@@ -1,0 +1,4 @@
+../Core/Src/codecSetup.c:12:9:Codec_Init	8
+../Core/Src/codecSetup.c:55:6:Codec_Reset	1
+../Core/Src/codecSetup.c:64:19:Codec_RegWrite	1
+../Core/Src/codecSetup.c:70:19:Codec_RegRead	1
