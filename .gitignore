@@ -1,0 +1,7 @@
+# STM32CubeIDE build output
+/Debug/
+/Release/
+
+# IDE / local settings
+/.claude/settings.local.json
+*.launch

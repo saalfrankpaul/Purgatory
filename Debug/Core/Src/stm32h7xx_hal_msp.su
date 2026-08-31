@@ -1,9 +1,0 @@
-../Core/Src/stm32h7xx_hal_msp.c:68:6:HAL_MspInit	16	static
-../Core/Src/stm32h7xx_hal_msp.c:92:6:HAL_ADC_MspInit	248	static
-../Core/Src/stm32h7xx_hal_msp.c:184:6:HAL_ADC_MspDeInit	16	static
-../Core/Src/stm32h7xx_hal_msp.c:226:6:HAL_I2C_MspInit	240	static
-../Core/Src/stm32h7xx_hal_msp.c:273:6:HAL_I2C_MspDeInit	16	static
-../Core/Src/stm32h7xx_hal_msp.c:304:6:HAL_I2S_MspInit	248	static
-../Core/Src/stm32h7xx_hal_msp.c:408:6:HAL_I2S_MspDeInit	16	static
-../Core/Src/stm32h7xx_hal_msp.c:445:6:HAL_TIM_Base_MspInit	24	static
-../Core/Src/stm32h7xx_hal_msp.c:468:6:HAL_TIM_Base_MspDeInit	16	static
