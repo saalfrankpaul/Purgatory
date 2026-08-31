@@ -58,7 +58,7 @@
  * D-/I-Cache sind bewusst aus -> keine DMA-Kohaerenz-Behandlung noetig.
  * ============================================================================ */
 
-#define BUFFER_SIZE        64             /* I2S-DMA-Block (Samples). Klein -> geringe I/O-Latenz. */
+#define BUFFER_SIZE        32             /* I2S-DMA-Block (Samples). Klein -> geringe I/O-Latenz. */
 #define SAMPLERATE         47991          /* tatsaechliche I2S-Rate (fuer die Filter-Koeffizienten) */
 
 #define PITCH_RATIO_DOWN   0.5f           /* eine Oktave runter */
@@ -71,15 +71,15 @@
 /* --- Tief-Stimme (Oktave runter) ---
  * Spielt mit 0.5x langsam vorwaerts; Korn springt beim Wrap nach vorne
  * (Neustart bei ~grainWrite - GRAIN_BASE_DELAY). */
-#define GRAIN_SIZE_DOWN    1024.0f        /* Kornlaenge (Samples) */
-#define GRAIN_BASE_DELAY   820            /* Mindest-Leseabstand zum Schreibzeiger */
+#define GRAIN_SIZE_DOWN    1400.0f        /* Kornlaenge (Samples) */
+#define GRAIN_BASE_DELAY   1000            /* Mindest-Leseabstand zum Schreibzeiger */
 
 /* --- Hoch-Stimme (Oktave hoch) ---
  * Spielt mit 2x vorwaerts; Korn springt beim Wrap ZURUECK (Neustart bei
  * ~grainWrite - GRAIN_BASE_UP - GRAIN_SIZE_UP -> eigene WSOLA-Basis noetig).
  * Vor dem 2x-Lesen ein 4.-Ordnung-Butterworth-Tiefpass, sonst faltet
  * Quellinhalt oberhalb fs/4 zurueck. */
-#define GRAIN_SIZE_UP_I    2000           /* Kornlaenge (int). Groesser = weniger Warble, mehr Latenz. */
+#define GRAIN_SIZE_UP_I    1400           /* Kornlaenge (int). Groesser = weniger Warble, mehr Latenz. */
 #define GRAIN_SIZE_UP      ((float) GRAIN_SIZE_UP_I)
 #define GRAIN_BASE_UP      1000            /* Mindest-Leseabstand. MUSS > WSOLA_SEARCH_UP + 16. */
 #define GRAIN_UP_LP_HZ     6000.0f        /* Anti-Alias-Grenzfrequenz (Kompromiss Helligkeit / Aliasing) */
@@ -93,15 +93,15 @@
  * und legt das Ergebnis in offXn ab, der ISR uebernimmt es beim Wrap. */
 #define WSOLA_TASK_LEAD    0.22f          /* Vorlauf als Kornbruchteil (~4.7-5.5 ms fuer den Task) */
 
-#define WSOLA_SEARCH       800            /* Tief: +/- Suchbereich (Samples), < GRAIN_BASE_DELAY - 8 */
-#define WSOLA_STEP         12             /* Tief: Grob-Suchraster (Parabel verfeinert sub-sample) */
-#define WSOLA_WIN          1204            /* Tief: Korrelationsfenster >= tiefste Periode (~585 fuer E2) */
+#define WSOLA_SEARCH       900            /* Tief: +/- Suchbereich (Samples), < GRAIN_BASE_DELAY - 8 */
+#define WSOLA_STEP         24             /* Tief: Grob-Suchraster (Parabel verfeinert sub-sample) */
+#define WSOLA_WIN          968            /* Tief: Korrelationsfenster >= tiefste Periode (~585 fuer E2) */
 #define WSOLA_WIN_STEP     24              /* Tief: Fensterschrittweite */
 
-#define WSOLA_SEARCH_UP    980            /* Hoch: +/- Suchbereich >= tiefste Periode (E2 ~585, Drop-D ~654) */
+#define WSOLA_SEARCH_UP    900            /* Hoch: +/- Suchbereich >= tiefste Periode (E2 ~585, Drop-D ~654) */
 #define WSOLA_COARSE_UP    28             /* Hoch: Grob-Suchraster (2-stufige Suche) */
 #define WSOLA_FINE_UP      4              /* Hoch: Fein-Suchraster um das Grob-Maximum */
-#define WSOLA_WIN_UP       868            /* Hoch: Korrelationsfenster */
+#define WSOLA_WIN_UP       968            /* Hoch: Korrelationsfenster */
 #define WSOLA_WIN_STEP_UP  24              /* Hoch: Fensterschrittweite */
 
 #if (WSOLA_SEARCH + 8 > GRAIN_BASE_DELAY)
@@ -196,7 +196,7 @@ typedef struct {
 static GrainVoiceState gvsDown = { 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1, 1 };
 static GrainVoiceState gvsUp   = { 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1, 1 };
 
-/* WSOLA-Suchtask: der ISR legt pro Kopf die Ankerpositionen ab und setzt das
+/* WSOLA-Suchtask: der ISR legt je Kopf die Ankerpositionen ab und setzt das
  * pend-Flag, der Task rechnet die Kreuzkorrelation (Burst-Last raus aus dem
  * I2S-Callback). rSelf/rRef sind absolute Bufferindizes auf laengst
  * geschriebene History-Samples -> race-frei zum Schreibzeiger. */
@@ -250,7 +250,7 @@ void HAL_I2SEx_TxRxCpltCallback(I2S_HandleTypeDef *hi2s) {
 void audioEngineInit(void) {
 	for (uint32_t i = 0; i < GRAIN_BUF_SIZE; i++) { grainBuf[i] = 0.0f; grainBufUp[i] = 0.0f; }
 
-	/* sin^2-Ueberblendfenster: eA = grainEnv[idx], eB = 1 - eA -> Summe = 1 */
+	/* sin^2-Ueberblendfenster (Hann): eB = 1 - eA -> Summe der beiden Koepfe = 1 */
 	for (uint32_t i = 0; i < GRAIN_ENV_SIZE; i++) {
 		float s = sinf((float) M_PI * (float) i / (float) GRAIN_ENV_SIZE);
 		grainEnv[i] = s * s;
@@ -310,15 +310,22 @@ static inline float grainReadAt(const float *buf, float rp) {
 
 /* --- WSOLA-Suche, Tief-Stimme --- */
 
-/* Kreuzkorrelation von 'buf' bei Position a gegen Position b, rueckwaerts
- * gefenstert (liest nie ueber den Schreibzeiger hinaus). */
+/* NORMIERTE Kreuzkorrelation von 'buf' bei Position a gegen Position b,
+ * rueckwaerts gefenstert (liest nie ueber den Schreibzeiger hinaus):
+ *   Sum(a*b) / sqrt(Sum(a*a) * Sum(b*b))   -> Ergebnis in [-1, 1].
+ * Pegelunabhaengig: die Suche rastet auf die beste Wellenform-AEHNLICHKEIT,
+ * nicht auf die lauteste Stelle -> weniger Einrasten auf Neben-Peaks bei
+ * Akkorden. Stille (kaum Energie) -> -2 (wird nie gewaehlt). */
 static float grainCorr(const float *buf, int32_t a, int32_t b) {
 	int32_t m = GRAIN_BUF_SIZE - 1;
-	float acc = 0.0f;
+	float ab = 0.0f, aa = 0.0f, bb = 0.0f;
 	for (int k = 0; k < WSOLA_WIN; k += WSOLA_WIN_STEP) {
-		acc += buf[(a - k) & m] * buf[(b - k) & m];
+		float x = buf[(a - k) & m];
+		float y = buf[(b - k) & m];
+		ab += x * y;  aa += x * x;  bb += y * y;
 	}
-	return acc;
+	if (aa < 1.0e-12f || bb < 1.0e-12f) return -2.0f;
+	return ab / sqrtf(aa * bb);
 }
 
 /* Sprungkorrektur (Samples, fraktional): um rBase grob suchen, dann Parabel-
@@ -345,12 +352,17 @@ static float grainWsolaSearch(const float *buf, int32_t rBase, int32_t rRef) {
 
 /* --- WSOLA-Suche, Hoch-Stimme: groesseres Fenster, 2-stufig --- */
 
+/* Normiert wie grainCorr (s. o.), groesseres Fenster. */
 static float grainCorrUp(const float *buf, int32_t a, int32_t b) {
 	int32_t m = GRAIN_BUF_SIZE - 1;
-	float acc = 0.0f;
-	for (int k = 0; k < WSOLA_WIN_UP; k += WSOLA_WIN_STEP_UP)
-		acc += buf[(a - k) & m] * buf[(b - k) & m];
-	return acc;
+	float ab = 0.0f, aa = 0.0f, bb = 0.0f;
+	for (int k = 0; k < WSOLA_WIN_UP; k += WSOLA_WIN_STEP_UP) {
+		float x = buf[(a - k) & m];
+		float y = buf[(b - k) & m];
+		ab += x * y;  aa += x * x;  bb += y * y;
+	}
+	if (aa < 1.0e-12f || bb < 1.0e-12f) return -2.0f;
+	return ab / sqrtf(aa * bb);
 }
 
 /* Erst grob ueber den ganzen Bereich, dann fein um das Grob-Maximum, dann
@@ -405,7 +417,7 @@ static inline void wsolaArm(uint8_t *arm, float dToWrap, float selfPh, float par
 	if (wsolaTaskHandle) vTaskNotifyGiveFromISR((TaskHandle_t) wsolaTaskHandle, &wsWoken);
 }
 
-/* --- Die beiden Stimmen --- */
+/* --- Die beiden Stimmen (je zwei sin^2/cos^2-ueberblendete Lesekoepfe) --- */
 
 /* Tief-Stimme: zwei um ein halbes Korn versetzte Lesekoepfe, sin^2/cos^2-
  * ueberblendet. Phase laeuft aufwaerts (rate > 0), Wrap bei 1. Beim Wrap wird

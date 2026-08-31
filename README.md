@@ -58,10 +58,12 @@ The up voice reads an **anti-alias-low-passed copy** (`grainBufUp`) because
 reading at 2× would otherwise fold content above `fs/4` back into the audible
 band.
 
-Each voice (`GrainVoiceState`) has **two read heads offset by half a grain**,
-cross-faded with a `sin²` / `cos²` window (`grainEnv` LUT, `eB = 1 − eA` exactly).
-Read position is `grainWrite − (GRAIN_BASE + phase·grainSize) + offset`, sampled
-with Catmull-Rom interpolation.
+Each voice (`GrainVoiceState`) has **two read heads half a grain apart**
+(`phA`, `phB`), crossfaded with a `sin²`/`cos²` (equal-power) window from the
+`grainEnv` LUT so the two weights always sum to 1. Read position per head is
+`grainWrite − (GRAIN_BASE + phX·grainSize) + offX`, sampled with Catmull-Rom
+interpolation. Whichever head is restarting is always masked by the other one
+sitting at its window peak.
 
 * **Down voice** (`grainVoice`): phase runs **up**, wraps at 1, grain jumps
   **forward** on wrap (restart ≈ `grainWrite − GRAIN_BASE_DELAY`). Reads at 0.5×.
@@ -75,13 +77,18 @@ On every grain wrap, a **cross-correlation search** picks the jump distance that
 makes the newly starting head phase-align with the partner head → no periodic
 detune / "warble" on sustained notes.
 
-The correlation search is **bursty** (a few hundred µs at once), so it does **not**
-run in the I2S ISR — it runs in a dedicated low-priority FreeRTOS task
-(`wsolaTask`). The ISR, a fixed fraction of a grain *before* each wrap
-(`WSOLA_TASK_LEAD`), projects the anchor positions to the post-wrap state and
-posts them to the task; the task computes the offset into `offAn` / `offBn`;
-the ISR adopts it (`offA = offAn`) at the wrap (double-buffered → no click
-mid-grain). Moving the search off the ISR is what lets `BUFFER_SIZE` be tiny.
+The correlation is **normalised** (`Σab / √(Σa²·Σb²)`, range −1…1), so it locks
+onto waveform *similarity* rather than the loudest stretch — the aim is to stop
+it snapping to a side-peak on chords.
+
+The search is **bursty** (a few hundred µs at once), so it does **not** run in
+the I2S ISR — it runs in a dedicated low-priority FreeRTOS task (`wsolaTask`).
+The ISR, a fixed fraction of a grain *before* each head's wrap
+(`WSOLA_TASK_LEAD`), projects that head's anchor positions to the post-wrap state
+(partner = the other head, ½ grain away) and posts them; the task computes the
+offset into `offXn`; the ISR adopts it (`offX = offXn`) at the wrap
+(double-buffered → no click mid-grain). Moving the search off the ISR is what
+lets `BUFFER_SIZE` be tiny.
 
 ### Threading
 
@@ -127,8 +134,11 @@ and the delay line being too small for the up voice.
 
 * **No formant correction** — the down octave sounds a bit darker, the up octave
   a bit thinner, than the dry. A tilt/LPC stage could be added later.
-* **Polyphony** — WSOLA locks onto the dominant note, so other notes in a chord
-  get some residual warble. Acceptable, not perfect.
+* **Polyphony** — a single time-shift cannot phase-align inharmonically related
+  notes, so complex chords / wide intervals keep some residual warble. The
+  normalised correlation metric reduces it; it does not remove it. (Offset
+  smoothing, grain-length dither and a 4-head/75 %-overlap variant were each
+  tried against it and reverted.)
 * Only ±1 octave (ratios 0.5 / 2.0). Other intervals would need proper
   fractional-rate interpolation.
 

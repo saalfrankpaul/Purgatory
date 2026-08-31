@@ -134,7 +134,7 @@ The ADC DMA IRQ is at a lower urgency and does no application work
 ┌─ wsolaTask (osPriorityBelowNormal, static 2 KB stack) ───────────────────────┐
 │ for(;;):                                                                     │
 │   ulTaskNotifyTake(pdTRUE, portMAX_DELAY)                                     │
-│   for each of the 4 heads (down A/B, up A/B):                                │
+│   for each of the 4 heads (down A/B, up A/B):                                 │
 │     wsTake()  → critical-section snapshot of {rSelf, rRef, pend}              │
 │     if pending: gvsX.offXn = grainWsolaSearch[Up](buf, rSelf, rRef)          │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -186,18 +186,23 @@ Both are ring buffers of power-of-two length, wrapped with `& (SIZE-1)`.
 `grainWrite` advances one slot per processed sample and is the single clock that
 everything else is phrased relative to.
 
-A **voice** (`GrainVoiceState`) resynthesises pitched audio with two read heads
-`A` and `B` that are always **half a grain out of phase** (`phB = phA ± 0.5`).
-Each head's contribution is windowed by a `sin²` envelope; the two windows are
-exact complements (`eB = 1 − eA`), so the crossfade sums to unity power with no
-amplitude ripple.
+A **voice** (`GrainVoiceState`) resynthesises pitched audio with **two read
+heads** (`phA`, `phB`) held **half a grain apart** in phase. Head A is weighted
+by a Hann window `eA = grainEnv[phA·N] = sin²(π·phA)`, head B by the complement
+`eB = 1 − eA = cos²(π·phA)`, so the two weights sum to exactly 1 (equal-power
+crossfade) and the output has no amplitude ripple.
 
 ```
-eA        = grainEnv[ (phA · GRAIN_ENV_SIZE) & (GRAIN_ENV_SIZE-1) ]   // = sin²(π·phA)
-rA        = grainWrite − (GRAIN_BASE + phA·grainSize) + offA
-rB        = grainWrite − (GRAIN_BASE + phB·grainSize) + offB
-out       = eA·read(rA) + (1−eA)·read(rB)
+rA   = grainWrite − (GRAIN_BASE + phA·grainSize) + offA
+rB   = grainWrite − (GRAIN_BASE + phB·grainSize) + offB
+eA   = grainEnv[ (phA·GRAIN_ENV_SIZE) & (GRAIN_ENV_SIZE−1) ]
+out  = eA·read(rA) + (1−eA)·read(rB)
 ```
+
+A single grain restart is therefore always masked by the *other* head sitting at
+its window peak (`eX ≈ 1`), so the seam itself is inaudible on clean single
+notes. What it cannot hide is a chord note that WSOLA failed to lock — that note
+is discontinuous at the seam and warbles once per grain (see §11).
 
 `read()` is 4-point Catmull-Rom interpolation (`grainReadAt`). Catmull-Rom was
 chosen over linear because linear interpolation has a built-in low-pass that
@@ -271,8 +276,8 @@ its partner**, via cross-correlation.
 * `rBase` = where the restarting head lands (its position with `off = 0`)
 * `rRef` = the partner head's current position
 * sweep `o ∈ [−WSOLA_SEARCH, +WSOLA_SEARCH]` step `WSOLA_STEP`, maximise
-  `grainCorr(buf, rBase + o, rRef)` = `Σ buf[rBase+o−k] · buf[rRef−k]`
-  (backward-windowed over `WSOLA_WIN`, sub-sampled by `WSOLA_WIN_STEP`)
+  `grainCorr(buf, rBase + o, rRef)` (backward-windowed over `WSOLA_WIN`,
+  sub-sampled by `WSOLA_WIN_STEP`)
 * refine the winning `o` with a 3-point parabola for sub-sample precision
 * return `o` — this becomes the head's `offX`
 
@@ -281,20 +286,28 @@ its partner**, via cross-correlation.
 the coarse peak) to keep the operation count down (~66 correlations vs ~137 for a
 flat sweep of the wider `WSOLA_SEARCH_UP` range).
 
-The correlation is **un-normalised** (`Σ a·b`, no `/√Σa²`). A normalised variant
-was tried; it did not help enough to justify the extra `sqrtf` per correlation
-and was reverted.
+The correlation is **normalised**:
+`grainCorr = Σ(a·b) / √(Σa²·Σb²)` ∈ [−1, 1]. Being level-independent, the search
+locks onto the best *waveform similarity* rather than the loudest region — the
+intent is to stop it snapping to a side-peak on chords. A near-silent window
+returns `−2` (never selected); the search returns offset `0` (neutral) when the
+best score over the whole range is still ≤ 0. Cost: one `sqrtf` + divide per
+correlation, absorbed by `wsolaTask` having plenty of headroom.
 
 `WSOLA_WIN*` must span at least one period of the lowest note (~585 samples for
 open low E). `WSOLA_SEARCH*` must be able to shift by ~one period so it can find
 *any* alignment — and, by the `#error` guards, must stay below `GRAIN_BASE*` so
 the search never reads past the write pointer.
 
-**`WSOLA_WIN_STEP` turned out to be the sensitive parameter.** A fine stride (6)
+**`WSOLA_WIN_STEP` turned out to be the sensitive parameter.** A fine stride
 makes the correlation metric jagged and prone to locking onto a side-peak; a
 coarse stride (**24**) smooths it and was the fix for the last residual
-warble/dropouts, together with a search range wide enough to cover a full low-E
-period (`WSOLA_SEARCH 800`) and a `GRAIN_BASE_DELAY` (820) big enough to hold it.
+warble/dropouts on single notes, together with a search range and a
+`GRAIN_BASE_DELAY` big enough to hold it.
+
+**Chord warble** is inherent to a single-lag time-shift on polyphonic material —
+the normalised metric and the failure-mode table cover the levers tried against
+it.
 
 ### 6.3 Offloading the search to a task
 
@@ -302,23 +315,23 @@ The search is a burst of a few thousand cache-cold multiply-accumulates —
 hundreds of µs at once. Running it in the I2S ISR set a floor on how small
 `BUFFER_SIZE` could be. So it runs in `wsolaTask` instead:
 
-**Post (ISR, `wsolaArm`)** — when a head's phase is within `WSOLA_TASK_LEAD` of
-wrapping (and `armX` is set):
+**Post (ISR, `wsolaArm`)** — per head (A and B of each voice), when that head is
+within `WSOLA_TASK_LEAD` of wrapping and its `armX` is set:
 
 1. project `Gw = grainWrite + dToWrap·grainSize` (grainWrite *at* the wrap)
 2. write `rSelf = Gw − baseDelay − selfPh·grainSize` and
-   `rRef = Gw − baseDelay − 0.5·grainSize + offPartner`
-3. set `pend = 1`, `vTaskNotifyGiveFromISR(wsolaTask)`, clear `armX`
+   `rRef  = Gw − baseDelay − 0.5·grainSize + partnerOff` (partner = the other head)
+3. clear `armX`, set `pendX = 1`, `vTaskNotifyGiveFromISR(wsolaTask)`
 
-**Compute (task)** — `ulTaskNotifyTake(pdTRUE)` wakes it; for each head it takes
-a critical-section snapshot (`wsTake`) of `{rSelf, rRef, pend}`, runs the search,
-and writes the result into `gvsX.offXn`.
+**Compute (task)** — `ulTaskNotifyTake(pdTRUE)` wakes it; for each of the 4 heads
+(down A/B, up A/B) it takes a critical-section snapshot (`wsTake`) of
+`{rSelf, rRef, pend}`, runs the search, and writes into `gvsX.offXn`.
 
 **Adopt (ISR)** — at the actual wrap, `grainVoice[Up]` does
-`v->offA = v->offAn` and re-arms. `offXn`/`offX` is a **double buffer**: the task
-writes `offXn` whenever it finishes; the ISR only latches it into the live
-`offX` at the wrap, so a mid-grain arrival can never jump the read pointer while
-`eA ≠ 0` (that would click).
+`v->offX = v->offXn` and re-arms. `offXn`/`offX` is a **double buffer**: the
+task writes `offXn` whenever it finishes; the ISR only latches it into the live
+`offX` at the wrap, so a mid-grain arrival can never jump the read pointer
+while the head's window ≠ 0 (that would click).
 
 **Why the projection is sound.** `rSelf` and `rRef` are both `Gw − baseDelay −
 …`; the `Gw` term cancels in `rSelf − rRef`, and the search only cares about that
@@ -338,7 +351,7 @@ other ways; the current form is the one that sounded right.
 
 ### 6.4 Read safety
 
-All four anchors are **absolute ring indices into already-written history**. The
+All eight anchors are **absolute ring indices into already-written history**. The
 task reads them (via the critical-section snapshot) some time after the ISR
 posted them, but `grainWrite` only ever advances, and the `#error` guards keep
 `rSelf ± WSOLA_SEARCH` strictly behind the point where `grainWrite` was when the
@@ -404,11 +417,12 @@ application tasks are statically allocated.
 
 **CPU** (very rough, caches off):
 
-* per-sample ISR work (2 voices + biquad + mix) ≈ a few hundred cycles →
-  low single-digit % at 48 kHz;
+* per-sample ISR work — `2 voices × 2 heads` Catmull-Rom reads + windows +
+  biquad + mix ≈ 200–300 cycles → ~1–2 % at 48 kHz;
 * each WSOLA search ≈ `(2·WSOLA_SEARCH/WSOLA_STEP) · (WSOLA_WIN/WSOLA_WIN_STEP)`
-  MACs ≈ 3–4 k, a couple per grain per voice, all inside `wsolaTask` — a few %
-  amortised, and crucially **not** in the ISR.
+  MACs ≈ 1–3 k (plus a `sqrtf`+divide per correlation for the normalised metric);
+  2 heads per grain per voice, all inside `wsolaTask` — a few % amortised, and
+  crucially **not** in the ISR.
 
 **Timing headroom.** The ISR must finish its ~16 samples well inside 667 µs; the
 `wsolaTask` search for a head must finish before that head wraps
@@ -424,9 +438,9 @@ previous offset for one cycle — graceful, and inaudible on sustained material.
 |---|---|---|---|
 | `grainBuf`, `grainBufUp` | ISR | ISR, `wsolaTask` | task only reads history slots `grainWrite` has already passed; no lock |
 | `grainWrite` | ISR | ISR, (`wsolaArm` snapshots it) | `int32` aligned = atomic; task uses the snapshot, not the live value |
-| `gvsX.phA/phB/offA/offB/armX` | ISR | ISR | ISR-only |
-| `gvsX.offAn/offBn` | `wsolaTask` | ISR | single aligned `float` = atomic; double-buffered into `offX` at the wrap |
-| `wsXX_rSelf/rRef/pend` | ISR (`wsolaArm`) | `wsolaTask` (`wsTake`) | `taskENTER_CRITICAL` on the read side masks the ISR → consistent triple snapshot |
+| `gvsX.phX/offX/armX` | ISR | ISR | ISR-only |
+| `gvsX.offXn` | `wsolaTask` | ISR | single aligned `float` = atomic; double-buffered into `offX` at the wrap |
+| `wsDnX_/wsUpX_ rSelf/rRef/pend` | ISR (`wsolaArm`) | `wsolaTask` (`wsTake`) | `taskENTER_CRITICAL` on the read side masks the ISR → consistent triple snapshot |
 | `controlData[9]` | `defaultTask` (in critical section) | ISR | per-element atomic; torn preset across a switch is inaudible |
 | `potData[9]` | ADC DMA | `defaultTask` | benign racing, values are just "recent" |
 | `dataReadyFlag` | `defaultTask` (once) | ISR | write-once gate |
@@ -441,7 +455,7 @@ previous offset for one cycle — graceful, and inaudible on sustained material.
 | periodic tremolo / dropouts across the whole output (dry too) | ISR overrunning its 667 µs slot | shrink per-sample work, raise `BUFFER_SIZE`, keep WSOLA out of the ISR |
 | warble on sustained single notes | WSOLA not locking | `WSOLA_WIN` (≥ period), `WSOLA_SEARCH` (≥ period), `WSOLA_WIN_STEP` (coarser = smoother metric) |
 | warble worse the lower you play | search range < low-note period, or `WSOLA_WIN` too short | raise `WSOLA_SEARCH*` / `WSOLA_WIN*`, raise `GRAIN_BASE*` to make room |
-| warble on chords only | mono-WSOLA locks the dominant note | inherent; larger `WSOLA_WIN` helps a little |
+| warble on chords / wide inharmonic intervals | no single lag aligns all notes; misaligned notes glitch at grain seams | inherent; the normalised correlation metric is the current mitigation; larger `GRAIN_SIZE` / `WSOLA_WIN` help a little. Tried & reverted: offset smoothing, grain-length dither, 4-head/75 %-overlap |
 | faint ~1 Hz flutter on some notes | stale `rRef` from the approximate projection (§6.3) | accepted; exact projection regresses other things |
 | "sparkle" / fizz on the up octave | anti-alias LP too high or bypassed | lower `GRAIN_UP_LP_HZ` |
 | clicks once per grain | offset latched mid-grain | `offXn`/`offX` double-buffer must latch only at the wrap (it does) |
