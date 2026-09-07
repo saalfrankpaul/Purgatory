@@ -23,6 +23,11 @@ All application code is in [`../Core/Src/main.c`](../Core/Src/main.c) inside the
               └────────────────────────────────────────────┴─────────────────────────────┘
 ```
 
+* **Two pitch engines, compile-time selectable** via `PITCH_ENGINE` in
+  [`../Core/Inc/main.h`](../Core/Inc/main.h): `PITCH_ENGINE_GRANULAR` (2-head
+  granular + WSOLA, §5–§6) or `PITCH_ENGINE_PV` (phase-locked phase vocoder,
+  §7). Only one is compiled in. §2–§4 and §8 are common; §5–§6 are granular-only,
+  §7 is PV-only.
 * **Sample rate** 48 kHz nominal (`SAMPLERATE 47991` is the actual rate the PLL
   yields, used only for filter coefficients).
 * **Only the left channel** is processed; the right channel is written as 0 and
@@ -35,27 +40,39 @@ All application code is in [`../Core/Src/main.c`](../Core/Src/main.c) inside the
 |---|---|
 | SYSCLK / CPU | 480 MHz (HSE 8 MHz → PLL1 ×120 / P=2) |
 | AXI / AHB (`HCLK`) | 240 MHz — this is what the AXI SRAM (`RAM_D1`) runs at |
-| Flash | 128 KB @ `FLASH_LATENCY_4`, ART accelerator on |
-| RAM used by the engine | AXI SRAM `RAM_D1` (0x2400_0000, 512 KB) — the big `float` buffers land here |
-| D-cache / I-cache | **OFF** |
+| Flash | 128 KB @ `FLASH_LATENCY_4` |
+| RAM — general | AXI SRAM `RAM_D1` (0x2400_0000, 512 KB) — output rings, `pvInRing`, task stacks, everything else |
+| RAM — phase-vocoder FFT scratch | **DTCM** (0x2000_0000, 128 KB) — 0-wait-state, off the AXI bus, no cache-miss latency (§7.8) |
+| RAM — DMA buffers | 256-byte `.dma_buffer` region in `RAM_D1`, MPU-marked non-cacheable |
+| I-cache | **ON** |
+| D-cache | **ON** |
 
-### 1.2 MPU and the "no cache" decision
+### 1.2 Caches and the DMA-coherency carve-out
 
-`MPU_Config()` installs one region covering the whole 4 GB space as
-**non-cacheable, non-bufferable, no-execute, shareable**, then enables the MPU
-with the default background map for privileged code. Net effect: caches are
-effectively disabled for all data.
+`MPU_Config()` installs two regions and enables the MPU with the privileged
+default background map:
 
-Consequences that shape the rest of the design:
+* **Region 0** — the top half of the external-memory space
+  (0x6000_0000–0xDFFF_FFFF, all unused) as `NO_ACCESS`.
+* **Region 1** — the 256-byte `.dma_buffer` section (`_sdma_buffer`, holds
+  `adcData` / `dacData` / `potData`) as **Normal, non-cacheable** (`TEX=1, C=0,
+  B=0`), higher priority than the background map.
 
-* **No cache-coherency handling for DMA.** `adcData`, `dacData`, `potData` are
-  touched by DMA and CPU with no `SCB_CleanInvalidateDCache` dances. This is the
-  main reason caches are off — it removes an entire class of bugs.
-* **Every RAM access is an AXI SRAM access at 240 MHz** (~2 CPU cycles latency,
-  more under contention). The DSP is written to be cache-friendly anyway
-  (sequential sweeps, power-of-two ring buffers), but the correlation search —
-  which strides through history with `& mask` indexing — pays full price. That
-  cost is precisely why the search was moved off the audio ISR (§5).
+Everything else (Flash, the rest of SRAM) keeps the Cortex-M7 default attributes
+= Normal cacheable, so with **both caches on**:
+
+* **I-cache** removes the 4-wait-state Flash stall on the phase vocoder's branchy
+  FFT / trig loops.
+* **D-cache** makes AXI-SRAM data access ~1 cycle instead of several — an FFT is
+  memory-bound, so this is what lets the `PV_ANA 4096` buffers that don't fit in
+  DTCM still stream fast from AXI-SRAM.
+* The **only** DMA targets are the three buffers in the non-cacheable region, so
+  there is no `SCB_CleanInvalidateDCache` maintenance anywhere and no class of
+  stale-data bugs. `.dma_buffer` is `NOLOAD`; `main()` `memset`s it before
+  starting the DMA.
+* The pitch engine keeps its **FFT scratch + analysis per-bin arrays** (`pvFrame`,
+  `pvSpec`, `pvMag`/`pvPhase`/… , the sine LUT) in **DTCM** — single-cycle, no
+  cache-miss/eviction cost during the strided FFT passes (§7.8).
 * **The FPU still matters a lot.** `arm_math.h` is linked but unused; the hot
   path is plain `float` + `math.h`.
 
@@ -73,16 +90,18 @@ Consequences that shape the rest of the design:
 
 The I2S is started once with
 `HAL_I2SEx_TransmitReceive_DMA(&hi2s2, dacData, adcData, BUFFER_SIZE)` and runs
-forever. The DMA is circular over the full `BUFFER_SIZE` (64 samples), and the
-HAL raises two callbacks per lap:
+forever. The DMA is circular over the full `BUFFER_SIZE` (**8** `int16` slots),
+and the HAL raises two callbacks per lap:
 
 * `HAL_I2SEx_TxRxHalfCpltCallback` → first half ready
 * `HAL_I2SEx_TxRxCpltCallback` → second half ready
 
 Each sets `inBufPtr` / `outBufPtr` to the correct half and calls `processData()`.
-So `processData()` runs every `BUFFER_SIZE/2 = 32` sample-slots ≈ **667 µs**, and
-processes `((BUFFER_SIZE/2) - 1) / 2` ≈ **16 left-channel samples** per call
-(the loop steps `n += 2` over an interleaved stereo buffer).
+So `processData()` runs every `BUFFER_SIZE/2 = 4` slots (2 stereo frames) ≈
+**~42 µs**, and processes `n < (BUFFER_SIZE/2) - 1` stepping `n += 2` — **2
+left-channel samples** per call over the interleaved stereo buffer. The small
+block keeps I/O latency negligible; the per-call fixed cost (preset pick,
+`portYIELD`) is paid more often but is cheap.
 
 ---
 
@@ -115,18 +134,24 @@ The ADC DMA IRQ is at a lower urgency and does no application work
 
 ## 4. Execution model — three contexts
 
+Shown for `PITCH_ENGINE_GRANULAR`. With `PITCH_ENGINE_PV` the middle context is
+`pvTask` instead of `wsolaTask` and the ISR's per-sample body is just
+`pv_write(leftIn)` + `pv_read_down()` + `pv_read_up()` (§7.2); `defaultTask` and
+the I/O framing are identical.
+
 ```
-┌─ I2S DMA IRQ (prio 5, ~667 µs period) ───────────────────────────────────────┐
+┌─ I2S DMA IRQ (prio 5, ~42 µs period) ────────────────────────────────────────┐
 │ processData()                                                                │
 │   pick preset from foot-switches                                             │
-│   for each of ~16 samples:                                                   │
-│     grainBuf[grainWrite]   = leftIn                                          │
+│   for each of 2 samples:                                                     │
+│     grainBuf[grainWrite]     = leftIn                                        │
 │     downOut = grainVoice(grainBuf, gvsDown)          ── may post a WSOLA job  │
-│     y = 4th-order Butterworth LP (leftIn)                                     │
-│     grainBufUp[grainWrite] = y                                              │
+│     grainBufUp[grainWrite]   = 4th-order Butterworth LP 2 kHz  (leftIn)       │
 │     upOut  = grainVoiceUp(grainBufUp, gvsUp)         ── may post a WSOLA job  │
+│     grainBufCorr[grainWrite] = 2nd-order Butterworth LP 160 Hz (leftIn)       │
 │     grainWrite = (grainWrite+1) & 8191                                       │
-│     clamp NaN/Inf; out = 2·(dry·leftIn + oct_down·downOut + oct_up·upOut)     │
+│     ramp dryS/downS/upS → targets; clamp NaN/Inf                            │
+│     out = leftIn·2·dryS + (downOut·downS + upOut·upS)·PITCH_MIX_MAKEUP        │
 │   portYIELD_FROM_ISR(wsWoken)                                                │
 └─────────────────────────────────────────────────────────────────────────────┘
         │ vTaskNotifyGiveFromISR (when a grain is ~WSOLA_TASK_LEAD from wrapping)
@@ -136,7 +161,7 @@ The ADC DMA IRQ is at a lower urgency and does no application work
 │   ulTaskNotifyTake(pdTRUE, portMAX_DELAY)                                     │
 │   for each of the 4 heads (down A/B, up A/B):                                 │
 │     wsTake()  → critical-section snapshot of {rSelf, rRef, pend}              │
-│     if pending: gvsX.offXn = grainWsolaSearch[Up](buf, rSelf, rRef)          │
+│     if pending: gvsX.offXn = grainWsolaSearch[Up](grainBufCorr, rSelf, rRef)  │
 └─────────────────────────────────────────────────────────────────────────────┘
 
 ┌─ defaultTask (osPriorityNormal, 1 KB stack, 5 ms period) ────────────────────┐
@@ -153,8 +178,8 @@ The ADC DMA IRQ is at a lower urgency and does no application work
 `HAL_I2SEx_TransmitReceive_DMA` (DMA starts, callbacks begin firing but
 `dataReadyFlag == 0` so `processData` returns immediately) →
 `HAL_ADC_Start_DMA` → `HAL_TIM_Base_Start` → `audioEngineInit()` →
-`osKernelInitialize` → `osThreadNew(defaultTask)` + `osThreadNew(wsolaTask)` →
-`osKernelStart()`.
+`osKernelInitialize` → `osThreadNew(defaultTask)` + `osThreadNew(wsolaTask)` (or
+`pv_start_task()` for `PITCH_ENGINE_PV`) → `osKernelStart()`.
 
 `dataReadyFlag` is raised **inside `StartDefaultTask`**, not in `main()`.
 Rationale: if audio were enabled before the scheduler is running, the first
@@ -165,7 +190,8 @@ wrap.
 ### 4.2 FPU flush-to-zero
 
 `FPSCR |= (3 << 24)` (FZ + DN) is set in three places: `main()`'s `SysInit`,
-`StartDefaultTask`, and `StartWsolaTask`. FreeRTOS lazily stacks the FPU context
+`StartDefaultTask`, and the pitch task (`StartWsolaTask` / `StartPvTask`).
+FreeRTOS lazily stacks the FPU context
 per task, so each task must set it once. Without FTZ, denormal `float`s — which
 appear naturally in a plucked note's exponential decay — trap into a slow
 software path and cause periodic CPU spikes that were audible as dropouts in an
@@ -178,8 +204,9 @@ earlier iteration.
 ### 5.1 The delay line and the two-head model
 
 ```
-grainBuf[8192]     raw dry history, written at grainWrite every sample
-grainBufUp[8192]   anti-alias-LP'd copy, same write index
+grainBuf[8192]      raw dry history, written at grainWrite every sample     (down-voice grain playback)
+grainBufUp[8192]    4th-order Butterworth LP @ 2 kHz, same write index      (up-voice grain playback)
+grainBufCorr[8192]  2nd-order Butterworth LP @ WSOLA_SEARCH_LP_HZ (160 Hz)  (WSOLA search only, both voices — §6.2)
 ```
 
 Both are ring buffers of power-of-two length, wrapped with `& (SIZE-1)`.
@@ -250,11 +277,12 @@ latency; this is the fundamental knob.
 Reading `grainBufUp` at 2× shifts everything up an octave, so any source content
 above `fs/4` (≈ 12 kHz) would alias down into the audible band. `grainBufUp` is
 therefore a **low-passed copy** of the input: a 4th-order Butterworth
-(`GRAIN_UP_LP_HZ = 6 kHz`) built as two cascaded RBJ biquads in Direct-Form-II-
+(`GRAIN_UP_LP_HZ = 2 kHz`) built as two cascaded RBJ biquads in Direct-Form-II-
 transposed, coefficients computed once in `audioEngineInit` with the two
 Butterworth pole-Q values (0.5412, 1.3066). A `+1e-18` bias on the biquad input
 keeps the filter state out of denormal range. The down voice reads at 0.5× and
-never aliases, so it reads `grainBuf` raw.
+never aliases, so its *playback* reads `grainBuf` raw — but its *search*, like
+the up voice's, correlates on the 160 Hz-filtered `grainBufCorr` (§6.2).
 
 ---
 
@@ -288,26 +316,42 @@ flat sweep of the wider `WSOLA_SEARCH_UP` range).
 
 The correlation is **normalised**:
 `grainCorr = Σ(a·b) / √(Σa²·Σb²)` ∈ [−1, 1]. Being level-independent, the search
-locks onto the best *waveform similarity* rather than the loudest region — the
-intent is to stop it snapping to a side-peak on chords. A near-silent window
-returns `−2` (never selected); the search returns offset `0` (neutral) when the
-best score over the whole range is still ≤ 0. Cost: one `sqrtf` + divide per
-correlation, absorbed by `wsolaTask` having plenty of headroom.
+locks onto the best *waveform similarity* rather than the loudest region. A
+near-silent window returns `−2` (never selected); the search returns offset `0`
+(neutral) when the best score over the whole range is still ≤ 0. Cost: one
+`sqrtf` + divide per correlation, absorbed by `wsolaTask` having plenty of
+headroom.
+
+**Both searches run on `grainBufCorr`, not the playback buffers.** `grainBufCorr`
+is a heavily low-passed copy of the input (2nd-order Butterworth,
+`WSOLA_SEARCH_LP_HZ`, one biquad in the ISR alongside the up-voice filter). On a
+chord, the wideband cross-correlation has one strong peak per note period and
+the "best" one flips between candidates frame to frame — that's the erratic
+jumping. Stripping the high harmonics collapses the correlation toward the
+single strongest low periodicity (usually the bass note), so the chosen offset
+stays put. Playback is untouched — only the alignment decision sees the filtered
+signal, and since both anchors (`rSelf`, `rRef`) read the *same* filtered buffer,
+the filter's group delay is common-mode and cancels in the offset. The cutoff is
+a guitar compromise: 160 Hz passes the chord bass fundamentals (drop-D 73 Hz up
+to high barre chords ~165 Hz) with the harmonic collision zone above already
+rolling off, while single mid notes still track. Lower → more chord stability,
+worse high single-note tracking.
 
 `WSOLA_WIN*` must span at least one period of the lowest note (~585 samples for
 open low E). `WSOLA_SEARCH*` must be able to shift by ~one period so it can find
 *any* alignment — and, by the `#error` guards, must stay below `GRAIN_BASE*` so
 the search never reads past the write pointer.
 
-**`WSOLA_WIN_STEP` turned out to be the sensitive parameter.** A fine stride
+**`WSOLA_WIN_STEP` turned out to be a sensitive parameter.** A fine stride
 makes the correlation metric jagged and prone to locking onto a side-peak; a
 coarse stride (**24**) smooths it and was the fix for the last residual
-warble/dropouts on single notes, together with a search range and a
-`GRAIN_BASE_DELAY` big enough to hold it.
+warble/dropouts on single notes. It's a crude decimation-without-anti-alias
+low-pass on the metric — `grainBufCorr` does the same job properly, so
+`WSOLA_WIN_STEP` may be a candidate to dial finer again.
 
 **Chord warble** is inherent to a single-lag time-shift on polyphonic material —
-the normalised metric and the failure-mode table cover the levers tried against
-it.
+the normalised metric and the `grainBufCorr` search low-pass are the two
+mitigations in place; the failure-mode table covers what else was tried.
 
 ### 6.3 Offloading the search to a task
 
@@ -360,7 +404,222 @@ this lap. No lock on the buffers themselves is needed.
 
 ---
 
-## 7. Control path
+## 7. Phase-vocoder engine (`pitchShiftPV.c`)
+
+Selected at compile time with `PITCH_ENGINE PITCH_ENGINE_PV` in
+[`../Core/Inc/main.h`](../Core/Inc/main.h). When it is active, the entire granular
+block in `main.c` (`grainBuf*`, `GrainVoiceState`, `grainVoice[Up]`,
+`grainWsolaSearch*`, `wsolaArm`, `StartWsolaTask`) is `#if`'d out, and
+`audioEngineInit` / `processData` / the RTOS thread creation take their PV
+branches instead. The two engines never coexist in one binary. Everything below
+lives in `pitchShiftPV.c`, wrapped in `#if PITCH_ENGINE == PITCH_ENGINE_PV`.
+
+### 7.1 Why this shape
+
+The granular engine time-shifts one lag for the whole signal; on a chord no
+single lag aligns every note (§6.2, §11). Per-partial tracking handles polyphony
+natively. Analysis is a phase vocoder (4096 FFT, instantaneous frequency per
+bin); synthesis is additive (an oscillator per tracked partial). The long
+analysis window resolves low drop-tuned harmonics but, being all past samples,
+costs no output latency — only the ~1-hop staleness of the parameters.
+
+### 7.2 Data flow
+
+```
+ ISR (processData)                     pvTask (prio 16, static 6 KB stack)
+ ─────────────────                     ──────────────────────────────────
+ pv_write(leftIn):                     ulTaskNotifyTake(pdTRUE, ∞)
+   pvInRing[pvW++ & 16383] = in        while (pvHopDone != pvHopReady):
+   every PV_HOP'th sample:               pvHopDone++
+     pvHopReady++                        pv_process_hop(pvHopDone·PV_HOP):
+     vTaskNotifyGiveFromISR ───────►        4096 analysis FFT
+                                            peaks → match/birth/kill pvTrk[]
+ pv_read_down()/up()  (per sample):         set each track's oFr*, oTg*
+   pv_osc_tick(dn): Σ over pvOscList:        (oTg* also gets the per-partial EQ)
+     oAm += (oTg−oAm)·PV_AMP_K               build pvOscList = loudest ≤PV_OSC_MAX
+     oPh += oFr; wrap; Σ += oAm·sin_lut(oPh)   tracks (score hysteresis)      ──┐
+   return softclip(Σ · PV_GAIN_{DOWN,UP})   ◄─────────────────────────────────┘ params
+```
+
+`pv_woken_take()` hands the accumulated `xHigherPriorityTaskWoken` back to
+`processData`, folded into the same `portYIELD_FROM_ISR` the granular path uses.
+
+### 7.3 Parameters
+
+| | value | reason |
+|---|---|---|
+| `PV_ANA` | **4096** (~12 Hz/bin) | analysis FFT + Hann. Drop-tuned low strings (~60 Hz fundamental, harmonics ~60 Hz apart) need ~4096 to be resolved / peak-detected at all. All past samples → **no output latency**, only ~1-hop parameter staleness. A shorter window fills faster (snappier attack) and only costs selectivity — frequency comes from the phase advance, not the bin grid. |
+| `PV_HOP` | **512** (~10.7 ms) | analysis / track-update period. Power of two (`pv_write` tests `pvW & (PV_HOP-1)`). Smaller → fresher oscillator params (faster attack, less lag on pitch changes) at a higher analysis-FFT rate (`fs/PV_HOP`). |
+| `PV_ANA_BINS` | `PV_ANA/2+1` = 2049 | analysis packed-spectrum size |
+| `PV_MAX_TRK` / `PV_TRK_TOL_BINS` / `PV_TRK_MISS` / `PV_TRK_KILL` | 64 / 2.0 / 3 / 11 | max tracked partials / frequency match tolerance (analysis bins) / miss-hops before amplitude → 0 / miss-hops before the slot is freed |
+| `PV_OSC_MAX` | **28** | hard cap on oscillators the ISR synthesises per hop (task keeps the loudest into `pvOscList`). ISR cost ≈ `2·PV_OSC_MAX` sines/sample. Overrun the I2S callback and audio hangs. `-O0` ≈ 20, `-Og` ≈ 32–40. |
+| `PV_AMP_SCALE` | `4/PV_ANA` | analysis magnitude (`≈ A·PV_ANA/4`, lobe-corrected) → oscillator amplitude `A` |
+| `PV_AMP_K` | 0.1 | per-sample one-pole coefficient for the oscillator amplitude ramp (~1 ms; ~0.02 ≈ 5 ms softer). Click-free either way — tracks are born at phase 0. |
+| `PV_OSC_NYQ` | 3.04 rad/sample | a partial whose shifted frequency reaches this is muted for that voice (alias guard, just under π) |
+| `PV_SIN_N` | 2048 | sine LUT size (`PV_SIN_N+1` entries in DTCM, linear-interpolated). Sets interpolation-distortion floor, not pitch. |
+| `PV_EQ` / `PV_EQ_N` / `PV_EQ_FLO_HZ` / `PV_EQ_FHI_HZ` | 1 / 32 / 25 / 12000 | per-partial "formant" EQ on / LUT points / log-frequency span (Hz). Control points `cpDn`/`cpUp` in `pv_init`. |
+| `PV_OUT_GAIN` / `PV_GAIN_DOWN` / `PV_GAIN_UP` | 1.0 / 2.5 / 4.0 | master × per-voice drive into the soft clipper (down reads quiet → hottest) |
+| `PV_PEAK_FLOOR_REL` | 1e-4 | a bin must exceed this fraction of the frame max to be a peak. Lower = more (also spurious) tracks; ISR load is capped by `PV_OSC_MAX` regardless. |
+| `PV_IRING` | 16384 | input ring — past `PV_ANA` + task-burst slack |
+| `PV_TRIG_EXACT` | 0 | 1 = exact `atan2f` in analysis instead of the Rajan approximation (A/B test) |
+
+DC (bin 0) and Nyquist are forced to zero — for guitar they carry
+nothing. Analysis loops run `k = 1 .. PV_ANA_BINS-2`.
+
+### 7.4 Analysis — once per hop
+
+For frame ending at `pvHopDone·PV_HOP`, window `pvInRing[start..start+PV_ANA]`
+(`start = endSample − PV_ANA`) into `pvFrame`, forward `arm_rfft_fast_f32` with the
+`PV_ANA` instance `pvFftA`. Then per analysis bin `k` (`1 .. PV_ANA_BINS−2`):
+
+* `pvMag[k] = √(re²+im²)` (HW `VSQRT`), `pvPhase[k] = pv_atan2f(im, re)` (Rajan
+  approx, ~0.0015 rad / −56 dB — fine for the frequency estimate and the
+  identity round-trip), track `maxMag`.
+* **Instantaneous frequency** from the inter-frame phase advance:
+  `dphi = pvPhase[k] − pvPrevPhase[k] − k·PV_EXP_ADV`, wrapped to `(−π, π]` with a
+  single `floorf`, then `pvFreq[k] = k·2π/N + dphi/HOP` (rad/sample).
+  `PV_EXP_ADV = 2π·HOP/PV_ANA` is the phase a bin-centre sinusoid should advance in
+  one hop. `pvPrevPhase[k] = pvPhase[k]` for next time.
+* **Peak flags** (`pvBinPeak`): local max over ±2 bins
+  (`m > k±1`, `m > k±2`, with `≥` on the upper side) and `m > PV_PEAK_FLOOR_REL ·
+  maxMag` (relative floor, `1e-4`).
+
+### 7.5 Tracking — `pv_process_hop`, once per hop
+
+After the peak flags:
+
+1. **Peak list**: for each `pvBinPeak[k]`, parabolic sub-bin refine on
+   `pvMag[k−1..k+1]` (offset `d` clamped `±0.5`), `pvPkFreq = pvFreq[k]` (already
+   sub-bin-exact from the phase advance), `pvPkAmp = pvMag[k] / pv_hann_lobe(d)`
+   (lobe-corrected true amplitude, `≈ A·PV_ANA/4`; `pv_hann_lobe` is a parabolic
+   approximation of the Hann main lobe).
+2. **Match** each peak to the nearest active `pvTrk[]` track within
+   `PV_TRK_TOL_BINS` (2.0 analysis bins). Unmatched peak → **birth** a track:
+   `oPh* = 0` (the sine starts at a zero crossing → click-free regardless of ramp
+   speed; every partial born the same hop starting at phase 0 also makes a sharp
+   `t = 0` impulse → pluck-like attack), `oAm* = oTg* = oFr* = 0`, `__DMB()`, then
+   `active = 1`. Unmatched track → `miss++`; at `miss > PV_TRK_MISS` (3) its
+   target amplitude is set to 0 (the ISR rings it down), at `miss ≥ PV_TRK_KILL`
+   (11) `active = 0`. `PV_MAX_TRK` = 64.
+3. **Set oscillator targets** for each live track: `oFrDn = freq·0.5`,
+   `oFrUp = freq·2` (rad/sample; set to 0, muting the track for that voice, if
+   `≥ PV_OSC_NYQ` = 3.04 — alias guard), `oTg* = pvPkAmp·PV_AMP_SCALE`
+   (`= 4/PV_ANA`) `· pv_eq_lut(pvEq{Dn,Up}, oFr*)` — the per-partial EQ (§7.5c) is
+   folded straight into the target amplitude, so the ISR never sees it.
+4. **Build `pvOscList`** — the ≤`PV_OSC_MAX` loudest tracks by
+   `score = max(oTg*, oAm*)`. **Hysteresis**: a track already in the list last hop
+   gets `score · 1.6`, so membership doesn't flicker hop-to-hop. A track
+   *re-entering* the list has its phase advanced by `oFr* · (gap · PV_HOP)` to
+   catch up the hops it sat frozen (otherwise the phase jump clicks). `pvOscDrop`
+   counts drops. `memcpy` into `pvOscList`, `__DMB()`, then publish `pvOscN`.
+
+The task **only** writes `oFr*`, `oTg*`, `active`, `pvOscList`/`pvOscN`, and (at
+birth, before `active`) `oPh*`/`oAm*`. Everything else about the oscillators is
+the ISR's.
+
+### 7.5b Synthesis — the oscillator bank, in the ISR
+
+`pv_read_down()` / `pv_read_up()` each call `pv_osc_tick(dn)` once per output
+sample. It reads `pvOscN`, `__DMB()`s (acquire the task's list + track writes),
+then walks `pvOscList` — for each still-`active` track:
+
+```
+oAm += (oTg − oAm) · PV_AMP_K          // one-pole amplitude smoother (~1 ms, PV_AMP_K = 0.1) — click-free birth/death
+oPh += oFr;  if (oPh ≥ 2π) oPh −= 2π   // single-subtract wrap (oFr < PV_OSC_NYQ < 2π)
+Σ  += oAm · pv_sin_lut(oPh)            // (PV_SIN_N+1)-entry sine LUT in DTCM, linear-interpolated
+```
+
+Returns `pv_softclip(Σ · PV_GAIN_{DOWN,UP})` — a tanh-Padé soft clipper per voice,
+so the down octave can be driven hot without hard clipping (and picks up a little
+saturation). No window, no OLA, no ring, no read gate — **output latency is only
+the parameter age**: the params for a sample played at time `t` came from the
+analysis ending `~[½..1½]·PV_HOP` before `t`, so ~11–16 ms on a pitch *change* and
+~0 on a held note. Below `pvSteady` (task still in startup backlog) `pv_osc_tick`
+returns 0.
+
+Cost: `pvOscN` (≤ `PV_OSC_MAX` = 28) iterations, ~25 cycles each, ×2 voices, per
+sample — hard-capped regardless of how many partials are live. `pvTrkActive` /
+`pvOscN` are debug globals. `pv_sin_lut` and `pv_softclip` are
+`__attribute__((always_inline))`: at `-O0` a plain `static inline` becomes a real
+`bl` per oscillator per sample and the I2S callback overruns (audio "hangs",
+looping the last buffer).
+
+**Race safety** (single Cortex-M7, ISR preempts task): `active`, `pvOscN` and the
+`float` params are naturally-aligned → atomic writes, never torn. Birth writes
+`oPh*`/`oAm*` into a slot the ISR is skipping (`active == 0`), then `__DMB()`,
+then `active = 1`; the ISR's `__DMB()` after reading `pvOscN` pairs with it. A
+mid-`pv_process_hop` tick just blends a few old and new track targets for one
+sample — inaudible (params move slowly).
+
+### 7.5c Per-partial EQ (`PV_EQ`, default **1**)
+
+Shifting every partial by 0.5×/2× drags the guitar's body/pickup resonances with
+it — the down octave goes dull, the up octave thin ("chipmunk"). Because each
+partial is synthesised on its own, a fixed **gain-vs-frequency curve per voice**
+fixes it for free: `pv_init` builds `pvEqDn` / `pvEqUp` (32-point LUTs over
+log-frequency, 25 Hz … 12 kHz) by log-interpolating the `{Hz, gain}` control
+points `cpDn` / `cpUp`. `pv_eq_lut` (one `log2f` + lerp) is evaluated once per
+track per hop **in the task** and multiplied into `oTg*` (step 3 above), so the
+ISR cost is zero. Down curve: sub cut, low-mid warmth. Up curve: strong low-mid
+boost, progressive HF tame. Tune the control points by ear.
+
+The earlier low-mixed **STFT residual** layer (broadband remainder through an
+inverse-FFT/OLA base layer) was **removed** — it ran ~40 ms behind the
+oscillators and trailed audibly on transients. History is in git.
+
+### 7.6 Debug globals
+
+`pvMaxLag` (should stay 1), `pvHopCyc` / `pvHopCycMax` (task per-hop cycles vs
+`PV_HOP·480e6/SAMPLERATE` ≈ 5.1 M at `PV_HOP 512`), `pvTrkActive` (live partials),
+`pvOscN` (oscillators the ISR is running, ≤ `PV_OSC_MAX`), `pvOscDrop` (times a
+track fell out of the shortlist — climbing = churn, listen for buzz).
+`PV_TRIG_EXACT` swaps `pv_atan2f` for `libm`.
+
+### 7.7 Concurrency
+
+| State | Written by | Read by | Protection |
+|---|---|---|---|
+| `pvInRing` | ISR (`pv_write`) | task | task only reads frames whose hop boundary `pvHopReady` already counted; `__DMB()` release before `pvHopReady++`, acquire at the top of `pv_process_hop` |
+| `pvW`, `pvHopReady` | ISR | ISR; task reads `pvHopReady` | `uint32` aligned = atomic |
+| `pvHopDone` | task | task | task-only |
+| `pvSteady` | task (after backlog empties) | ISR (gates `pv_osc_tick`) | `uint8` atomic; one-way 0→1 |
+| `pvTrk[].active` | task (birth 0→1 after `__DMB()`; death 1→0) | ISR (`pv_osc_tick`) | `uint8` atomic; birth writes `oPh*`/`oAm*` into an *inactive* slot the ISR skips, then `__DMB()`, then `active`; ISR `__DMB()`s before reading the flags |
+| `pvTrk[].oFr*`, `.oTg*` | task (once per hop) | ISR (per sample) | aligned `float` = atomic write, never torn; a one-sample stale/fresh blend at the hop boundary is inaudible |
+| `pvTrk[].oPh*`, `.oAm*` | ISR (per sample) | ISR; task (phase catch-up on list re-entry, into an active slot) | aligned `float` = atomic; the task only touches `oPh*` of a track it is *adding back* to `pvOscList` this hop, one write, immediately before publishing `pvOscN` |
+| `pvOscList[]`, `pvOscN` | task (once per hop) | ISR (`pv_osc_tick`) | `memcpy` list, `__DMB()`, then `pvOscN` (release); ISR reads `pvOscN`, `__DMB()` (acquire), then the list. Stale list for ≤1 sample at the boundary is inaudible. |
+| `pvOscMember[]`, `pvTrkHop[]` | task | task | task-only (hysteresis + catch-up bookkeeping) |
+| `pvWoken` | ISR | ISR (`pv_woken_take`) | taken + cleared each block |
+
+If the task falls behind, the `while` loop drains the backlog on the next notify;
+a sustained overrun shows `pvMaxLag` climbing (see §7.8). The oscillator bank
+itself never underruns — it has no input dependency, only stale params.
+
+### 7.8 Memory placement (why DTCM)
+
+An FFT is memory-bound. History: at a 1024-point FFT a hop was ~2.44 M cycles vs
+budget with only the I-cache on (~3.7 M without either cache); DTCM buffers cut it
+to ~1.5 M. The D-cache (§1.2) then let `PV_ANA` grow to 4096.
+
+**Placement** (`PV_DTCM` → `.dtcm_bss` in `DTCMRAM`; `PV_BINBUF` → plain D-cached
+AXI). Split by access pattern:
+
+| buffers | where | why |
+|---|---|---|
+| `pvFftA` instance, `pvFrame`/`pvSpec` (`PV_ANA`), `pvMag`/`pvPhase`/`pvPrevPhase`/`pvFreq` (`PV_ANA_BINS`), `pvSin` LUT, `pvEqDn`/`pvEqUp` | **DTCM** (~90 KB) | strided FFT butterflies + the analysis per-bin arrays the peak/track code hits randomly + the LUTs the ISR/task read — DTCM has no miss/eviction cost |
+| `anaWin`, `pvBinPeak`, `pvTrk`/`pvPk*`, `pvOscList`, `pvOscMember`/`pvTrkHop`, task stack | D-cached AXI (`PV_BINBUF`) | sequential sweeps / ISR-touched track state — the D-cache streams these |
+| `pvInRing` (16384) | D-cached AXI | large ring |
+
+`.dtcm_bss` is `NOLOAD`, so `pv_init()` `memset`s every DTCM buffer before use.
+
+Per-hop **task** budget = `PV_HOP·480e6/SAMPLERATE` ≈ 5.1 M cycles at `PV_HOP 512`
+— one 4096 forward FFT + the per-bin analysis sweeps + tracking + the shortlist
+build. Re-check `pvHopCyc`. The **ISR** additionally runs the oscillator bank
+(§7.5b, ≤ `2·PV_OSC_MAX` sines/sample); watch that the I2S callback still finishes
+well inside the ~42 µs callback period.
+
+---
+
+## 8. Control path
 
 * ADC1 samples all 9 pots into `potData[9]` via circular DMA, triggered by TIM3
   at 100 Hz. Nothing in software drives it; `potData` is simply always current.
@@ -369,74 +628,119 @@ this lap. No lock on the buffers themselves is needed.
   (`CONTROL_SETTING_ALPHA` — currently `0`, i.e. no smoothing) and a dead-zone
   (values below `0.055` snap to `0` for a clean "off"), then copies the 9 values
   into `controlData[9]` inside a short `taskENTER_CRITICAL()`.
-* `processData` reads three of those nine (`dry`, `oct_down`, `oct_up`) **once
-  per callback**, selected by the two foot-switches (`SW_1` → Blue preset,
-  `SW_2` → Green, neither → Red). Reading them once per block, not per sample,
-  keeps the switch/branch cost negligible and avoids mid-block preset changes.
+* `processData` reads three of those nine (`dryT`, `downT`, `upT`) **once per
+  callback**, selected by the two foot-switches (`SW_1` → Blue preset, `SW_2` →
+  Green, neither → Red). These are *targets*: the actual mix gains `dryS` / `downS`
+  / `upS` (function-`static`, persist across calls) one-pole-ramp toward them per
+  sample (`presetRampK ≈ 0.0005`, ~17 ms), so a preset switch or a pot twist
+  glides instead of stepping. Reading the targets once per block avoids mid-block
+  preset changes.
 
 The critical section is the only place `controlData` is written; `processData`
 reads it without a lock, which is safe because each element is a single aligned
 `float` (atomic) and a torn *set* of three values across a preset boundary is
-inaudible.
+inaudible — and the ramp smooths it anyway.
 
 ---
 
-## 8. Numerical robustness
+## 9. Numerical robustness
 
 | Guard | Where | Against |
 |---|---|---|
-| FZ + DN in `FPSCR` | `main`, both tasks | denormal-induced CPU spikes in note decays |
+| FZ + DN in `FPSCR` | `main`, `defaultTask`, pitch task | denormal-induced CPU spikes in note decays |
 | `+1e-18` on biquad input | `processData` | biquad state decaying into denormal range |
 | input clamp `leftIn ∈ [−1,1]` | `processData` | out-of-range codec samples |
 | `downOut,upOut ∈ (−4,4)` else `0` | `processData` | a single `NaN`/`Inf` from a voice poisoning the mix via `NaN·0` (a zeroed gain does **not** save you) |
 | output clamp `leftOut ∈ [−1,1]` | `processData` | mix overflow before the `int16` cast |
+| PV: `pv_softclip` per voice | `pv_read_down/up` | the driven-hot down octave (phase-0 births spike) reaching the mix over ±1 |
 | `bestS < 1e-9 → return 0` | search | correlation on silence |
 | `den < −1e-9` before parabola divide | search | divide-by-zero in the peak refine |
 
-The final mix has a `× 2.0f` makeup gain (`(dry·leftIn + …) · 2`), applied before
-the output clamp.
+Mix (`processData`, before the output clamp):
+`leftOut = leftIn·2·dryS + (downOut·downS + upOut·upS)·PITCH_MIX_MAKEUP`.
+The dry term carries a fixed `×2` so a full dry pot is unity at the output; the
+`PITCH_MIX_MAKEUP` makeup is **wet-only** — `2.0f` for `PITCH_ENGINE_GRANULAR`
+(windowed grain voices come out ~0.5–0.7×), `1.0f` for `PITCH_ENGINE_PV` (the
+oscillator bank scales itself to unity and has its own per-voice gain + soft
+clipper).
 
 ---
 
-## 9. Resource budget
+## 10. Resource budget
 
-**RAM (all `static`, in `RAM_D1`):**
+Only one engine's buffers are linked (the other side is `#if`'d out).
+
+**RAM — `PITCH_ENGINE_GRANULAR`** (all `static`, in `RAM_D1`):
 
 | Buffer | Bytes |
 |---|---|
 | `grainBuf[8192] float` | 32 KB |
 | `grainBufUp[8192] float` | 32 KB |
+| `grainBufCorr[8192] float` | 32 KB |
 | `grainEnv[512] float` | 2 KB |
 | `adcData` + `dacData` (`int16[64]` ×2) | 256 B |
 | `wsolaTaskStack[512] uint32` | 2 KB |
 | task TCBs, `gvs*`, biquad state, `ws*` anchors | < 1 KB |
-| **engine total** | **≈ 68 KB** of 512 KB |
+| **engine total** | **≈ 100 KB** of 512 KB |
 
-FreeRTOS heap (`configTOTAL_HEAP_SIZE = 15 KB`) is nearly untouched — both
-application tasks are statically allocated.
+**RAM — `PITCH_ENGINE_PV`** (all `static`; `PV_ANA 4096`):
 
-**CPU** (very rough, caches off):
+| Buffer | Where | size |
+|---|---|---|
+| `pvFrame`,`pvSpec` (`float[PV_ANA]`), `pvMag`/`pvPhase`/`pvPrevPhase`/`pvFreq` (`float[PV_ANA_BINS]`), `pvSin[PV_SIN_N+1]`, `pvEqDn`/`pvEqUp[32]`, `pvFftA` | **DTCM** | ≈ 90 KB of 128 (shares `DTCMRAM` with the main stack — check `.map`) |
+| `anaWin[PV_ANA]`, `pvBinPeak`, `pvTrk[64]` (~5 KB), `pvPk*`, `pvOscList`/`pvOscMember`/`pvTrkHop`, `pvTaskStack[1536]` | D-cached AXI `RAM_D1` | ≈ 30 KB |
+| `pvInRing[16384]` | D-cached AXI `RAM_D1` | 64 KB |
+| `pvFftA` twiddles (CMSIS: 4096 rfft + 2048 cfft) | flash `.rodata` | ~40 KB |
+| `adcData`+`dacData`+`potData` | `.dma_buffer` (non-cacheable, `RAM_D1`) | 256 B |
+
+**CPU — `PITCH_ENGINE_GRANULAR`** (very rough; the granular engine predates the
+caches being enabled — it's fine either way):
 
 * per-sample ISR work — `2 voices × 2 heads` Catmull-Rom reads + windows +
-  biquad + mix ≈ 200–300 cycles → ~1–2 % at 48 kHz;
+  the 2 kHz (4th-order) and 160 Hz (2nd-order) biquads + mix ≈ 250–350 cycles
+  → ~2 % at 48 kHz;
 * each WSOLA search ≈ `(2·WSOLA_SEARCH/WSOLA_STEP) · (WSOLA_WIN/WSOLA_WIN_STEP)`
   MACs ≈ 1–3 k (plus a `sqrtf`+divide per correlation for the normalised metric);
   2 heads per grain per voice, all inside `wsolaTask` — a few % amortised, and
   crucially **not** in the ISR.
 
-**Timing headroom.** The ISR must finish its ~16 samples well inside 667 µs; the
-`wsolaTask` search for a head must finish before that head wraps
+**CPU — `PITCH_ENGINE_PV`** (measured with `DWT->CYCCNT`; watch `pvHopCyc`):
+
+* **ISR, per sample** — the oscillator bank: at most `PV_OSC_MAX` (28) tracks ×
+  ~25 cycles (one-pole ramp + phase incr + LUT sin + soft clip), ×2 voices —
+  **hard-capped** regardless of how many partials are live, unlike the earlier
+  per-`pvTrkActive` cost. Roughly **~12–15 %** of the I2S callback budget at the
+  cap. `pv_sin_lut` / `pv_softclip` must inline (`always_inline`) or the loop
+  turns into a call per oscillator and overruns.
+* **Task, per hop** (budget `PV_HOP·480e6/SAMPLERATE` ≈ 5.1 M at `PV_HOP 512`):
+  1 forward 4096 FFT + per-bin analysis over 2049 bins (`sqrtf`, `pv_atan2f`,
+  inst-freq, peak flags) + peak list + track matching + per-track EQ LUT +
+  shortlist build. No inverse FFT. **Verify `pvHopCyc` after any change.**
+* Load-bearing: **both caches on**, the FFT scratch + analysis per-bin arrays +
+  sine/EQ LUTs in **DTCM**, `pv_atan2f` (Rajan poly, not `libm`).
+
+**Timing headroom.** The ISR must finish its 2 samples well inside the ~42 µs
+callback period; the `wsolaTask` search for a head must finish before that head wraps
 (`grainSize / rate` samples after it was armed ≈ several ms of slack at
 `WSOLA_TASK_LEAD = 0.22`). If a search is late, the grain simply reuses the
 previous offset for one cycle — graceful, and inaudible on sustained material.
 
+For `PITCH_ENGINE_PV` there are two margins: the **task** has the hop period
+(~10.7 ms at `PV_HOP 512`) for the 4096 FFT + tracking; a late hop just means
+staler oscillator params, never a dropout. The **ISR** also runs the oscillator
+bank (§7.5b) — its per-sample budget must cover up to `2·PV_OSC_MAX` sine
+evaluations on top of the existing per-sample work; `PV_OSC_MAX` is what keeps
+that bounded.
+
 ---
 
-## 10. Shared state / concurrency
+## 11. Shared state / concurrency
+
+Granular engine (for the PV engine see §7.7):
 
 | State | Written by | Read by | Protection |
 |---|---|---|---|
-| `grainBuf`, `grainBufUp` | ISR | ISR, `wsolaTask` | task only reads history slots `grainWrite` has already passed; no lock |
+| `grainBuf`, `grainBufUp`, `grainBufCorr` | ISR | ISR (`grainBuf`/`grainBufUp` playback), `wsolaTask` (`grainBufCorr` search) | task only reads history slots `grainWrite` has already passed; no lock |
 | `grainWrite` | ISR | ISR, (`wsolaArm` snapshots it) | `int32` aligned = atomic; task uses the snapshot, not the live value |
 | `gvsX.phX/offX/armX` | ISR | ISR | ISR-only |
 | `gvsX.offXn` | `wsolaTask` | ISR | single aligned `float` = atomic; double-buffered into `offX` at the wrap |
@@ -448,41 +752,67 @@ previous offset for one cycle — graceful, and inaudible on sustained material.
 
 ---
 
-## 11. Failure modes & how they present
+## 12. Failure modes & how they present
 
 | Symptom | Likely cause | Lever |
 |---|---|---|
-| periodic tremolo / dropouts across the whole output (dry too) | ISR overrunning its 667 µs slot | shrink per-sample work, raise `BUFFER_SIZE`, keep WSOLA out of the ISR |
+| periodic tremolo / dropouts across the whole output (dry too) | ISR overrunning its ~42 µs callback slot | shrink per-sample work, raise `BUFFER_SIZE`, keep WSOLA out of the ISR |
 | warble on sustained single notes | WSOLA not locking | `WSOLA_WIN` (≥ period), `WSOLA_SEARCH` (≥ period), `WSOLA_WIN_STEP` (coarser = smoother metric) |
 | warble worse the lower you play | search range < low-note period, or `WSOLA_WIN` too short | raise `WSOLA_SEARCH*` / `WSOLA_WIN*`, raise `GRAIN_BASE*` to make room |
-| warble on chords / wide inharmonic intervals | no single lag aligns all notes; misaligned notes glitch at grain seams | inherent; the normalised correlation metric is the current mitigation; larger `GRAIN_SIZE` / `WSOLA_WIN` help a little. Tried & reverted: offset smoothing, grain-length dither, 4-head/75 %-overlap |
+| high single notes (above ~G4) track erratically or the octave "drops out" on them | `WSOLA_SEARCH_LP_HZ` too low — their fundamental is below the search low-pass cutoff, so the search has nothing to lock to | raise `WSOLA_SEARCH_LP_HZ` |
+| warble on chords / wide inharmonic intervals | no single lag aligns all notes; misaligned notes glitch at grain seams | inherent; the normalised correlation metric + the `grainBufCorr` search low-pass (`WSOLA_SEARCH_LP_HZ`, biases alignment to the bass) are the mitigations; larger `GRAIN_SIZE` / `WSOLA_WIN` help a little. Tried & reverted: offset smoothing, grain-length dither, 4-head/75 %-overlap |
 | faint ~1 Hz flutter on some notes | stale `rRef` from the approximate projection (§6.3) | accepted; exact projection regresses other things |
 | "sparkle" / fizz on the up octave | anti-alias LP too high or bypassed | lower `GRAIN_UP_LP_HZ` |
 | clicks once per grain | offset latched mid-grain | `offXn`/`offX` double-buffer must latch only at the wrap (it does) |
 | CPU spikes during note decay | FPU denormals | `FPSCR` FZ+DN in every context |
 
+PV engine (`PITCH_ENGINE_PV`) — oscillator-bank synthesis:
+
+| Symptom | Likely cause | Lever |
+|---|---|---|
+| octaves sound clean but "synthetic" / no pick attack, no breath | expected — the path is pure additive sines (the broadband STFT residual was removed for its latency) | inherent; onset handling (§13) would help the attack |
+| octave "blooms in" over the first ~2–3 hops of each note | the analysis window has to fill with the new note before its partials cross the peak threshold | smaller `PV_ANA` or `PV_HOP`; `PV_AMP_K` up; onset detection (§13) is the real fix |
+| gurgly / unstable on distorted or percussive guitar | inharmonic / noisy input → few stable tracks, thrashing births/deaths | raise `PV_TRK_MISS`/`PV_TRK_KILL`; this material is genuinely hard for a sine model |
+| buzz on the octaves at a fixed rate | shortlist churn — a track flickering in/out of `pvOscList`, phase frozen while out | hysteresis + phase catch-up already handle this; if `pvOscDrop` climbs, raise `PV_OSC_MAX` or the hysteresis factor |
+| dropouts / tremolo across the whole output incl. dry, or audio loops the last buffer | ISR overrun — the oscillator bank pushed `processData` past its slot (at `-O0` if the hot helpers didn't inline) | lower `PV_OSC_MAX`; confirm `-Og`; check `pvOscN` and the callback timing |
+| `pvMaxLag` climbing, `pvHopCyc` > budget | the 4096 analysis FFT + tracking over real time | both caches on; `PV_DTCM` on the FFT scratch; `pv_atan2f` (poly) only; `PV_HOP 1024` |
+| pitch lags fast bends / vibrato by ~10 ms | oscillator params are one hop stale | smaller `PV_HOP` (fresher params, more analysis FFTs/s) |
+| zipper noise / clicks on notes | `PV_AMP_K` too large (ramp too abrupt) | lower `PV_AMP_K` toward 0.02 |
+| up octave aliases / whistles on high notes | partial shifted past Nyquist | `PV_OSC_NYQ` guard should mute it (< π); check it's < 3.1 |
+| clipping | `PV_GAIN_DOWN`/`PV_GAIN_UP` drive into the soft clipper too hard | trim by ear |
+| flash `.rodata` overflow | a second FFT twiddle set got linked (e.g. generic `arm_rfft_fast_init_f32`, or a second instance) | length-specific inits only; keep to the one 4096 instance |
+
 ---
 
-## 12. Deliberate limitations / extension points
+## 13. Deliberate limitations / extension points
 
-* **No formant correction** — pitched voices carry the dry's spectral envelope
-  scaled with them (down = darker, up = thinner). A spectral-tilt or LPC
-  envelope-warp stage (~+15 ms) could be dropped in front of the voices.
-* **Ratios fixed at 0.5 / 2.0.** Other intervals need genuine fractional-rate
-  resampling in the read head, not just a different `rate`.
-* **Mono WSOLA.** True polyphonic alignment would need per-partial tracking
-  (which is what the removed phase-vocoder attempted, at a latency the pedal
-  couldn't afford).
+* **Formant correction.** The **granular** engine has none — pitched voices carry
+  the dry's spectral envelope scaled with them (down darker, up thinner). The
+  **PV** engine has a fixed per-voice EQ curve (§7.5c) that puts most of it back;
+  a signal-dependent `envIn(freq)/envIn(freq·ratio)` ratio (cepstral / LPC) would
+  be more exact but needs the envelope estimate back in the task.
+* **Ratios fixed at 0.5 / 2.0.** The oscillator bank handles any ratio for free
+  (`oFr* = freq·ratio`); the octave assumption is only in the `main.h` `#define`s.
+* **PV onset / transient.** A new note takes ~2–3 hops to fill the analysis
+  window before its partials cross the peak threshold, then ramps in over
+  `PV_AMP_K` — the attack softens and there is no pick noise (the broadband STFT
+  residual that used to supply it was removed: it trailed the oscillators by
+  ~40 ms). An onset detector could shortcut the amp ramp or force early births; a
+  short-window transient path could reinstate the pick noise time-aligned.
+* **PV on noisy/distorted input.** The sine model is weak where the signal isn't
+  a sum of stable partials.
 * **One footswitch layer.** The 3 presets are `{Red, Blue, Green}` via 2
   switches; a third switch or a latch could add more.
 
 ---
 
-## 13. File map
+## 14. File map
 
 | File | Contents |
 |---|---|
-| `Core/Src/main.c` — `USER CODE` regions | the entire engine: `audioEngineInit`, `processData`, `grainReadAt`, `grainCorr[Up]`, `grainWsolaSearch[Up]`, `wsolaArm`, `grainVoice[Up]`, `wsTake`, `StartWsolaTask`, `StartDefaultTask` |
+| `Core/Src/main.c` — `USER CODE` regions | dispatch + shared bits: `audioEngineInit`, `processData`, `StartDefaultTask`; granular engine (`#if PITCH_ENGINE_GRANULAR`): `grainReadAt`, `grainCorr[Up]`, `grainWsolaSearch[Up]`, `wsolaArm`, `grainVoice[Up]`, `wsTake`, `StartWsolaTask` |
+| `Core/Src/pitchShiftPV.c` / `Core/Inc/pitchShiftPV.h` | pitch engine (`#if PITCH_ENGINE_PV`): FFT analysis + peak tracking + per-partial EQ + shortlist (`pv_process_hop`, task) → oscillator bank + soft clipper (`pv_osc_tick` in `pv_read_down/up`, ISR). API `pv_init`/`pv_start_task`/`pv_write`/`pv_read_down/up`/`pv_woken_take` |
+| `Core/Inc/main.h` — `USER CODE BEGIN Private defines` | `PITCH_ENGINE` selector, `PITCH_RATIO_DOWN/UP`, `PITCH_MIX_MAKEUP` |
 | `Core/Src/codecSetup.c` / `.h` | CS4270 reset + register config over I2C4 (slave mode, HPF off, right channel muted) |
 | `Core/Src/freertos.c` | CubeMX RTOS scaffold, unused by the app |
 | `Core/Src/stm32h7xx_it.c` | ISR vectors — DMA1_S0/S1 (I2S), DMA2_S0 (ADC), TIM1 tick |

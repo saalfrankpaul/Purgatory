@@ -139,6 +139,18 @@ SECTIONS
     _edata = .;        /* define a global symbol at data end */
   } >RAM_D1 AT> FLASH
 
+  /* DMA-Ziel-Puffer: eigene 256-Byte-Region, per MPU nicht-cachebar gemacht
+   * (D-Cache ist an). NOLOAD -> main() memset't sie. */
+  .dma_buffer (NOLOAD) :
+  {
+    . = ALIGN(256);
+    _sdma_buffer = .;
+    KEEP(*(.dma_buffer))
+    KEEP(*(.dma_buffer*))
+    . = ALIGN(256);
+    _edma_buffer = .;
+  } >RAM_D1
+
   /* Uninitialized data section */
   . = ALIGN(4);
   .bss :
@@ -154,6 +166,19 @@ SECTIONS
     _ebss = .;         /* define a global symbol at bss end */
     __bss_end__ = _ebss;
   } >RAM_D1
+
+  /* DTCM: 0-Waitstate RAM @ CPU-Takt, nicht am AXI-Bus, kein DMA-Zugriff.
+   * Fuer die Hot-Buffer des Phasenvocoders. NOLOAD -> vom Startup NICHT
+   * genullt; pv_init() memset't alles selbst. */
+  .dtcm_bss (NOLOAD) :
+  {
+    . = ALIGN(8);
+    _sdtcm_bss = .;
+    *(.dtcm_bss)
+    *(.dtcm_bss*)
+    . = ALIGN(8);
+    _edtcm_bss = .;
+  } >DTCMRAM
 
   /* User_heap_stack section, used to check that there is enough RAM left */
   ._user_heap_stack :

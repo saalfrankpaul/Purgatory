@@ -4,9 +4,25 @@ Firmware for a **polyphonic octave / pitch-shifter guitar pedal** on an STM32H75
 It generates a **one-octave-down** and a **one-octave-up** voice from the dry
 input in real time and mixes all three under foot-switch-selectable presets.
 
-The pitch shifting is a **granular / delay-line engine with WSOLA grain
-alignment** — no FFT. Two earlier approaches (a phase vocoder, and a small-FFT
-peak-shift for the up voice) were tried and removed; see *History* below.
+Two pitch-shift engines, picked at build time by `PITCH_ENGINE` in
+[`Core/Inc/main.h`](Core/Inc/main.h):
+
+* **`PITCH_ENGINE_GRANULAR`** — a granular / delay-line engine with WSOLA grain
+  alignment, no FFT. Lower latency (~20 ms), clean on single notes, residual
+  warble on chords (one time-shift can't align inharmonic notes).
+* **`PITCH_ENGINE_PV`** — **FFT analysis + per-partial tracking + a time-domain
+  oscillator bank** ([`Core/Src/pitchShiftPV.c`](Core/Src/pitchShiftPV.c)), the
+  current default, built to handle chords. A 4096-pt analysis FFT (all past
+  samples → no output delay) tracks partials by frequency; each partial is
+  resynthesised as a sine **in the I2S ISR**, so latency is ~0 on a held note.
+  Per-partial EQ restores the timbre the octave shift drags off, and a per-voice
+  soft clipper lets the low octave be driven loud.
+
+Earlier phase-vocoder attempts (large-FFT peak-shift; then a split analysis/
+synthesis STFT with overlap-add; then an oscillator bank *plus* a low-mixed STFT
+residual layer) were removed — windowed OLA floored latency around 35–40 ms and
+the residual trailed the oscillators audibly. The engine now keeps only the
+analysis and resynthesises purely with oscillators.
 
 Full runtime model, DSP derivations and concurrency analysis:
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
@@ -20,7 +36,7 @@ Full runtime model, DSP derivations and concurrency analysis:
 | MCU | STM32H750VBTx, Cortex-M7 @ 480 MHz, 128 KB flash, 1 MB RAM (D1 512 KB) |
 | Audio codec | Cirrus Logic CS4270, I2S2 full-duplex DMA, 48 kHz / 16-bit, config over I2C4 |
 | Controls | 9 potentiometers on ADC1 (circular DMA, TIM3-triggered), 2 foot-switches `SW_1` / `SW_2` on GPIOD |
-| Caches | D-cache and I-cache **off** (MPU region non-cacheable) → no DMA coherency handling needed |
+| Caches | **I-cache + D-cache on**; the ~200 bytes of DMA buffers live in an MPU-carved non-cacheable region (`.dma_buffer`) so there's no cache maintenance. The phase vocoder's FFT scratch stays in **DTCM** (0-wait-state, no miss latency). |
 | Channels | left channel processed, right channel muted |
 
 The 9 pots map to 3 presets × `{ up, dry, down }` gain:
@@ -35,21 +51,29 @@ The 9 pots map to 3 presets × `{ up, dry, down }` gain:
 
 ## How it works
 
-All DSP lives in [`Core/Src/main.c`](Core/Src/main.c) (`USER CODE` sections only;
-the rest is CubeMX-generated).
+The granular engine lives in [`Core/Src/main.c`](Core/Src/main.c) (`USER CODE`
+sections); the phase vocoder is [`Core/Src/pitchShiftPV.c`](Core/Src/pitchShiftPV.c).
+`main.c`'s ISR and mix are shared; `#if PITCH_ENGINE` swaps which engine feeds
+`downOut` / `upOut`.
 
-### Signal flow
+### Signal flow (granular engine)
 
 ```
-                         ┌──────────────── grainBuf[8192] (raw dry history)
- I2S in ──► leftIn ──┬──►│
-                     │   └──► 4th-order Butterworth LP ──► grainBufUp[8192]
+                         ┌──────────────── grainBuf[8192]      (raw dry history, grain playback)
+ I2S in ──► leftIn ──┬──►├──► 4th-order Butterworth LP 2 kHz ─► grainBufUp[8192]   (anti-alias, up-voice playback)
+                     │   └──► 2nd-order Butterworth LP 160 Hz ► grainBufCorr[8192] (WSOLA search only, both voices)
                      │
                      ├──► grainVoice(grainBuf,  gvsDown)  ──► downOut   (octave down, 0.5×)
                      ├──► grainVoiceUp(grainBufUp, gvsUp)  ──► upOut     (octave up,   2×)
                      │
- I2S out ◄── clamp( leftIn·dry + downOut·oct_down + upOut·oct_up )
+ I2S out ◄── clamp( leftIn·2·dryS + (downOut·downS + upOut·upS)·PITCH_MIX_MAKEUP )
 ```
+
+`dryS` / `downS` / `upS` are the three preset gains, one-pole-ramped per sample
+toward the selected preset's pot values (`presetRampK`, ~17 ms) so switching
+presets or twisting a pot doesn't step the mix. The wet makeup
+(`PITCH_MIX_MAKEUP`, 2× granular / 1× PV) applies to the octave voices only; the
+dry term carries its own fixed 2× so a full dry pot is unity at the output.
 
 ### Granular voices
 
@@ -78,8 +102,18 @@ makes the newly starting head phase-align with the partner head → no periodic
 detune / "warble" on sustained notes.
 
 The correlation is **normalised** (`Σab / √(Σa²·Σb²)`, range −1…1), so it locks
-onto waveform *similarity* rather than the loudest stretch — the aim is to stop
-it snapping to a side-peak on chords.
+onto waveform *similarity* rather than the loudest stretch.
+
+Both voices' searches correlate against **`grainBufCorr`** — a heavily
+low-passed copy of the input (2nd-order Butterworth, `WSOLA_SEARCH_LP_HZ`,
+160 Hz) — **not** the wideband playback buffers. Stripping the high harmonics
+collapses a chord's cross-correlation (which otherwise has one competing peak
+per note) toward the single strong low periodicity, usually the bass, so the
+search stops jumping between candidates frame to frame. Playback stays
+full-bandwidth; only the alignment decision uses the filtered signal. The
+cutoff is a guitar compromise — low enough to isolate chord bass fundamentals,
+high enough that single mid notes still track; lower it for more chord
+stability, raise it if high single-note lines get erratic.
 
 The search is **bursty** (a few hundred µs at once), so it does **not** run in
 the I2S ISR — it runs in a dedicated low-priority FreeRTOS task (`wsolaTask`).
@@ -90,15 +124,65 @@ offset into `offXn`; the ISR adopts it (`offX = offXn`) at the wrap
 (double-buffered → no click mid-grain). Moving the search off the ISR is what
 lets `BUFFER_SIZE` be tiny.
 
+### Pitch engine (`PITCH_ENGINE_PV`) — analysis + oscillator bank
+
+Built to handle chords, which the time-domain engine can't fully. Two stages:
+
+**Analysis + tracking** (`pvTask`, once per `PV_HOP` = 512 samples). A **4096-pt
+FFT** (`PV_ANA`, ~12 Hz bins) resolves the low drop-tuned harmonics; the window is
+all past samples so it adds no output delay. Per bin: magnitude, phase, and
+**instantaneous frequency from the inter-hop phase advance** (sub-Hz, independent
+of the bin grid). Local-max peaks are **tracked across frames by frequency** into
+`pvTrk[]` (birth / match / age-out at `PV_TRK_MISS` … `PV_TRK_KILL` misses), each
+track carrying a continuous `{frequency, amplitude, phase}` per voice.
+
+**Synthesis — oscillator bank, in the ISR.** `pv_read_down()` / `pv_read_up()`
+walk a task-built shortlist of the loudest tracks (`pvOscList`, capped at
+`PV_OSC_MAX`) and sum one sine each: `phase += freq·ratio`, `amp → target`
+(one-pole ramp, `PV_AMP_K`), `Σ amp·sin(phase)` via a DTCM sine LUT. **No
+synthesis FFT, no overlap-add window, no ring** — output latency is just the
+~1-hop staleness of the parameters, so **~0 for a held note** and ~10–15 ms while
+a new note's pitch locks. New tracks are born at phase 0 / amp 0, so the ramp
+fades them in click-free and every partial starting at phase 0 makes a natural
+pluck transient.
+
+Two refinements keep the shortlist quiet:
+
+* **Per-partial EQ** (`PV_EQ`) — a fixed gain-vs-log-frequency curve per voice
+  (`pvEqDn` / `pvEqUp`, built in `pv_init` from `{Hz, gain}` control points),
+  applied to each track's target amplitude. The 0.5×/2× shift drags the guitar's
+  body/pickup resonances with it; this puts the timbre back (down: sub cut,
+  low-mid warmth; up: low-mid boost, progressive HF tame against "chipmunk").
+* **Soft clipper** (`pv_softclip`, tanh-Padé) per voice in the ISR, so the down
+  octave can be driven hot (`PV_GAIN_DOWN`) — it reads quiet and its phase-0
+  births spike — without hard clipping, adding a little guitar-ish saturation.
+
+**Shortlist hysteresis.** A track flickering in/out of `pvOscList` hop-to-hop
+would have its phase frozen while out, then jump on re-entry → buzz at the hop
+rate. Prior members get a score bonus (`×1.6`) so membership is sticky, and a
+re-entering track's phase is advanced by `freq · gap` to catch up. `pvOscDrop`
+counts drops for debugging.
+
+**Budget.** ISR: ~2·`pvOscN` sine evals per sample, hard-capped at
+`2·PV_OSC_MAX`. Task: one 4096 FFT + analysis + tracking per hop, well under the
+per-hop cycle budget (`pvHopCyc` / `pvHopCycMax`). Load-bearing: **both caches
+on**, FFT scratch + analysis arrays + sine/EQ LUTs in **DTCM**, poly
+`pv_atan2f`, and `pv_sin_lut` / `pv_softclip` forced `always_inline` (at `-O0` a
+plain `static inline` becomes a real call per oscillator per sample → ISR
+overrun).
+
+Debug globals (non-static, read in the debugger): `pvHopCyc` / `pvHopCycMax` /
+`pvMaxLag` (should be 1) / `pvTrkActive` / `pvOscDrop`.
+
 ### Threading
 
 | Context | Priority | Job |
 |---|---|---|
-| I2S DMA ISR → `processData()` | NVIC 5 | per-sample: delay line, both voices, anti-alias biquad, mix, output |
-| `wsolaTask` → `StartWsolaTask()` | `osPriorityBelowNormal`, static 2 KB stack | WSOLA cross-correlation searches |
+| I2S DMA ISR → `processData()` | NVIC 5 | per-sample: pitch engine feed/read, mix, output |
+| `wsolaTask` **or** `pvTask` (per `PITCH_ENGINE`) | `osPriorityBelowNormal` / prio 16 | WSOLA searches / phase-vocoder FFT work |
 | `defaultTask` → `StartDefaultTask()` | `osPriorityNormal` | pot smoothing every 5 ms, sets `dataReadyFlag` once after `osKernelStart()` |
 
-FPU **flush-to-zero + default-NaN** is set in `main()` and in both tasks —
+FPU **flush-to-zero + default-NaN** is set in `main()` and in every task —
 otherwise denormals in a note's decay are emulated in software and cause CPU
 spikes.
 
@@ -106,13 +190,42 @@ spikes.
 
 ## Latency
 
-Per voice ≈ `(GRAIN_BASE + GRAIN_SIZE / 2) / fs`, roughly 20–35 ms at the current
-settings, plus `BUFFER_SIZE / 2 / fs` of I/O buffering. The dry path is
-latency-free (mixed directly in the ISR).
+* **Granular**: per voice ≈ `(GRAIN_BASE + GRAIN_SIZE / 2) / fs`, roughly
+  20–35 ms, plus `BUFFER_SIZE / 2 / fs` of I/O buffering.
+* **Pitch engine (PV)**: the oscillator bank has **no synthesis-side delay** —
+  latency is only the parameter age (~1 hop, `PV_HOP/fs` ≈ 11 ms) and it's ~0 on
+  a held note. What you hear as "attack" is the analysis window filling with the
+  new note until its partials cross the peak threshold (2–3 hops); a smaller
+  `PV_HOP` or `PV_ANA` shortens it.
+
+The dry path is latency-free (mixed directly in the ISR) for both engines.
 
 ---
 
-## Tuning knobs (`#define`s at the top of `main.c`)
+## Tuning knobs
+
+`PITCH_ENGINE` (`main.h`) selects the engine. The rest are `#define`s at the
+top of `main.c` (granular) or `pitchShiftPV.c` (PV).
+
+**Pitch engine** (`pitchShiftPV.c`):
+
+| Define | Effect |
+|---|---|
+| `PV_OUT_GAIN`, `PV_GAIN_DOWN` / `PV_GAIN_UP` | master (1.0) + per-voice drive into the soft clipper, by ear — **2.5 / 4.0** (the down octave reads quiet, so it runs hottest). |
+| `PITCH_MIX_MAKEUP` (`main.h`) | wet-only makeup: `1.0f` for PV, `2.0f` for granular. |
+| `PV_ANA` | analysis FFT + window, **4096**. Larger = better low-note resolution at **no latency cost** (all past samples), but a new note fills it slower → softer attack. Frequency comes from phase advance, not bins, so a smaller window only costs selectivity. |
+| `PV_HOP` | **512** (~10.7 ms). Analysis / param-update period. Smaller → fresher params (faster attack / pitch tracking) at more FFTs/s. |
+| `PV_MAX_TRK` / `PV_TRK_TOL_BINS` / `PV_TRK_MISS` / `PV_TRK_KILL` | max tracked partials (64) / frequency match tolerance in bins (2.0) / miss-hops before amp→0 (3) / before the slot frees (11). Widen the tolerance if vibrato drops partials; raise the miss counts for noisy input. |
+| `PV_OSC_MAX` | **28** — hard cap on oscillators the ISR synthesises (task keeps the loudest). Too high → I2S callback overruns and the audio hangs. `-O0` tolerates ~20, `-Og` ~32–40. |
+| `PV_SIN_N` | sine LUT size (2048) — bigger = less interpolation distortion, more DTCM. Sets timbral purity, not pitch. |
+| `PV_AMP_K` | oscillator amplitude ramp (one-pole, **0.1** ≈ 1 ms; ~0.02 ≈ 5 ms softer). Click-free either way thanks to the phase-0 birth. |
+| `PV_OSC_NYQ` | shifted-frequency ceiling (3.04 rad/sample) — a partial past it is muted for that voice (alias guard). |
+| `PV_PEAK_FLOOR_REL` | how loud a bin must be vs the frame max to count as a peak (**1e-4**). Lower = more (also spurious) tracks; ISR load is capped by `PV_OSC_MAX` regardless. |
+| `PV_EQ` / `PV_EQ_N` / `PV_EQ_FLO_HZ` / `PV_EQ_FHI_HZ` | per-partial "formant" EQ on (1) / LUT points (32) / log-frequency range (25 Hz … 12 kHz). Curve control points `cpDn` / `cpUp` are in `pv_init` — tune by ear. |
+| `PV_IRING` | input ring (16384) — past `PV_ANA` + task-burst slack. |
+| `PV_TRIG_EXACT` | 1 = exact `atan2f` in analysis instead of the Rajan approximation (A/B test only). |
+
+**Granular** (`main.c`):
 
 | Define | Effect |
 |---|---|
@@ -123,6 +236,7 @@ latency-free (mixed directly in the ISR).
 | `WSOLA_SEARCH` / `WSOLA_SEARCH_UP` | ± search range. Needs to span ~one period of the lowest note to align low tones. |
 | `WSOLA_WIN` / `WSOLA_WIN_UP` | correlation window length (≥ lowest period). |
 | `WSOLA_WIN_STEP` / `WSOLA_WIN_STEP_UP` | correlation sub-sampling stride. Coarser (**24**) smooths the metric and stops it locking onto side-peaks — this was the fix for the residual warble/dropouts. |
+| `WSOLA_SEARCH_LP_HZ` | cutoff of the search-only low-pass (`grainBufCorr`). Lower = more chord stability (search biased to bass fundamentals), worse high single-note tracking. |
 | `WSOLA_TASK_LEAD` | how far before the wrap the search is kicked off (task response headroom). |
 
 Compile-time guards in `main.c` catch `WSOLA_SEARCH*` too large for `GRAIN_BASE*`
@@ -132,27 +246,40 @@ and the delay line being too small for the up voice.
 
 ## Known limitations (by design)
 
-* **No formant correction** — the down octave sounds a bit darker, the up octave
-  a bit thinner, than the dry. A tilt/LPC stage could be added later.
-* **Polyphony** — a single time-shift cannot phase-align inharmonically related
-  notes, so complex chords / wide intervals keep some residual warble. The
-  normalised correlation metric reduces it; it does not remove it. (Offset
-  smoothing, grain-length dither and a 4-head/75 %-overlap variant were each
-  tried against it and reverted.)
+* **Formant correction** — the PV engine has a per-partial EQ that puts back most
+  of the timbre the shift drags off; the **granular** engine has none, so its
+  down octave is a bit darker and its up octave a bit thinner than the dry.
+* **Polyphony (granular engine)** — a single time-shift cannot phase-align
+  inharmonically related notes, so complex chords / wide intervals keep some
+  residual warble. The normalised correlation metric and the search-only
+  low-pass (`grainBufCorr`, biases alignment to the bass) reduce it; they don't
+  remove it. (Offset smoothing, grain-length dither and a 4-head/75 %-overlap
+  variant were each tried against it and reverted.) **The `PITCH_ENGINE_PV`
+  phase vocoder is the answer to this** — it resynthesises each partial
+  coherently rather than aligning one lag for all of them.
 * Only ±1 octave (ratios 0.5 / 2.0). Other intervals would need proper
-  fractional-rate interpolation.
+  fractional-rate interpolation (granular) or fractional bin remapping (PV).
 
 ---
 
 ## Build
 
 STM32CubeIDE project (`.ioc` + `.cproject`). CMSIS-DSP is linked as the prebuilt
-`arm_cortexM7lfsp_math` library, though `main.c` currently only uses `math.h`
-(`sinf` / `cosf` / `M_PI`). Build and flash from the IDE; there is no external
-toolchain script.
+`arm_cortexM7lfsp_math` library — the granular engine uses only `math.h`; the
+phase vocoder uses `arm_rfft_fast_f32`. Build and flash from the IDE; there is
+no external toolchain script.
 
-Non-`main.c` sources: `codecSetup.c` (CS4270 register setup), `freertos.c`,
-and the CubeMX HAL/startup files.
+The Debug config builds at **`-Og`** (Release at `-Os`). The H750VB has only
+**128 KB of flash**, and CMSIS FFT twiddle/bit-reversal tables dominate
+`.rodata`; the PV build has **one** 4096 rfft instance (~40 KB of tables) and
+fits. `pv_init` uses length-specific inits, never the generic
+`arm_rfft_fast_init_f32` (drags in every size, ~28 KB more). `-Og` also matters
+at runtime: at `-O0` the ISR oscillator loop calls out to `pv_sin_lut` per
+partial per sample and overruns — the hot helpers are `always_inline` to blunt
+that, and `PV_OSC_MAX` is the backstop.
+
+Non-`main.c` sources: `pitchShiftPV.c` (pitch engine), `codecSetup.c` (CS4270
+register setup), `freertos.c`, and the CubeMX HAL/startup files.
 
 ---
 
@@ -163,7 +290,11 @@ and the CubeMX HAL/startup files.
 | `while(1)` polled 4-state pitch shifter | replaced |
 | FreeRTOS phase vocoder (STFT, 4096-pt FFT, peak-shift, formant correction, peak tracking) | too much latency (~130 ms) and "metallic" on the up octave — **removed** |
 | Hybrid: granular down + small-FFT peak-shift vocoder up (own task) | up octave still metallic (peak-shift discards attack/body noise) — **removed** |
-| **Granular both voices, separate engines, WSOLA in a task** | current |
+| Granular both voices, separate engines, WSOLA in a task | `PITCH_ENGINE_GRANULAR` — current default, good on single notes |
+| Phase-locked STFT with split 4096-analysis / 1536-synthesis + overlap-add | got the low octave accurate, but windowed OLA floored latency at ~35–40 ms — **replaced** |
+| Oscillator bank + a low-mixed STFT **residual** layer for attack/air | residual ran ~40 ms behind the oscillators and trailed audibly on transients — **residual removed** |
+| 4096 FFT analysis + per-partial tracking + **time-domain oscillator bank** (sines in the ISR), per-partial EQ, per-voice soft clipper | `PITCH_ENGINE_PV` — current default; latency ~0 on held notes, sound approved on hardware |
 
-The removed engines are gone from the source (they were `#if`-gated dead code).
-Notes on why each was dropped are in the developer memory.
+The *removed* engines are gone from the source. The current pair
+(`PITCH_ENGINE_GRANULAR` / `_PV`) is a build-time toggle, not dead code. Notes on
+the earlier attempts are in the developer memory.

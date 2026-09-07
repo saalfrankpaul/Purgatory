@@ -23,11 +23,13 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "stdlib.h"
+#include "string.h"
 #include "codecSetup.h"
 #define ARM_MATH_CM7
-#include "arm_math.h"          /* nur noch fuer M_PI / sinf / cosf */
+#include "arm_math.h"          /* M_PI / sinf / cosf; PV nutzt zusaetzlich arm_rfft_fast_f32 */
 #include "FreeRTOS.h"
 #include "task.h"
+#include "pitchShiftPV.h"     /* Phasenvocoder-Engine (per PITCH_ENGINE in main.h) */
 
 /* USER CODE END Includes */
 
@@ -53,16 +55,18 @@
  * startenden Kopf phasengleich zum Partnerkopf aus (verhindert Warble). Die
  * Suche laeuft im wsolaTask, nicht im I2S-ISR -> BUFFER_SIZE frei minimierbar.
  *
- * Mix im I2S-ISR:  out = dry*leftIn + oct_down*downOut + oct_up*upOut
+ * Mix im I2S-ISR:  out = dry*leftIn + (down*downOut + up*upOut)*PITCH_MIX_MAKEUP
+ *   dry laeuft mit Unity durch; Makeup nur auf die Wet-Stimmen. Die drei Pegel
+ *   rampen per Sample -> weicher Preset-Wechsel.
  * Latenz je Stimme ~= (GRAIN_BASE + GRAIN_SIZE/2) / fs   (~19-25 ms).
  * D-/I-Cache sind bewusst aus -> keine DMA-Kohaerenz-Behandlung noetig.
  * ============================================================================ */
 
-#define BUFFER_SIZE        32             /* I2S-DMA-Block (Samples). Klein -> geringe I/O-Latenz. */
+#define BUFFER_SIZE        8             /* I2S-DMA-Block (Samples). Klein -> geringe I/O-Latenz. */
 #define SAMPLERATE         47991          /* tatsaechliche I2S-Rate (fuer die Filter-Koeffizienten) */
 
-#define PITCH_RATIO_DOWN   0.5f           /* eine Oktave runter */
-#define PITCH_RATIO_UP     2.0f           /* eine Oktave hoch   */
+/* PITCH_RATIO_DOWN / PITCH_RATIO_UP + PITCH_ENGINE stehen jetzt in main.h
+ * (beide Engines teilen sie). */
 
 /* --- Delayline / Ueberblendung (beide Stimmen) --- */
 #define GRAIN_BUF_SIZE     8192           /* Delayline-Laenge, MUSS Zweierpotenz sein (Wrap per &-Maske) */
@@ -82,7 +86,7 @@
 #define GRAIN_SIZE_UP_I    1400           /* Kornlaenge (int). Groesser = weniger Warble, mehr Latenz. */
 #define GRAIN_SIZE_UP      ((float) GRAIN_SIZE_UP_I)
 #define GRAIN_BASE_UP      1000            /* Mindest-Leseabstand. MUSS > WSOLA_SEARCH_UP + 16. */
-#define GRAIN_UP_LP_HZ     6000.0f        /* Anti-Alias-Grenzfrequenz (Kompromiss Helligkeit / Aliasing) */
+#define GRAIN_UP_LP_HZ     2000.0f        /* Anti-Alias-Grenzfrequenz (Kompromiss Helligkeit / Aliasing) */
 
 /* --- WSOLA (Sprungkorrektur beim Kornwechsel) ---
  * Kreuzkorreliert das neu startende Korn gegen die aktuelle Position des
@@ -95,14 +99,25 @@
 
 #define WSOLA_SEARCH       900            /* Tief: +/- Suchbereich (Samples), < GRAIN_BASE_DELAY - 8 */
 #define WSOLA_STEP         24             /* Tief: Grob-Suchraster (Parabel verfeinert sub-sample) */
-#define WSOLA_WIN          968            /* Tief: Korrelationsfenster >= tiefste Periode (~585 fuer E2) */
+#define WSOLA_WIN          768            /* Tief: Korrelationsfenster >= tiefste Periode (~585 fuer E2) */
 #define WSOLA_WIN_STEP     24              /* Tief: Fensterschrittweite */
 
 #define WSOLA_SEARCH_UP    900            /* Hoch: +/- Suchbereich >= tiefste Periode (E2 ~585, Drop-D ~654) */
 #define WSOLA_COARSE_UP    28             /* Hoch: Grob-Suchraster (2-stufige Suche) */
 #define WSOLA_FINE_UP      4              /* Hoch: Fein-Suchraster um das Grob-Maximum */
-#define WSOLA_WIN_UP       968            /* Hoch: Korrelationsfenster */
+#define WSOLA_WIN_UP       768            /* Hoch: Korrelationsfenster */
 #define WSOLA_WIN_STEP_UP  24              /* Hoch: Fensterschrittweite */
+
+/* --- Suchsignal-Tiefpass ---
+ * NUR fuer die Kreuzkorrelation, NICHT fuer die Kornwiedergabe. Streift die
+ * hohen Harmonischen ab, damit die Korrelation bei Akkorden auf die tiefen
+ * Grundtoene (Basssaite) einrastet statt zwischen den Toenen zu springen -
+ * die Wiedergabe bleibt breitbandig. 2. Ordnung Butterworth, gemeinsam von
+ * beiden Stimmen benutzt. Auf Gitarre gewaehlt: die Grundtoene aller
+ * Akkord-Basstoene (Drop-D ~73 Hz bis hohe Barre-Akkorde ~165 Hz) laufen
+ * verlustfrei durch, die Harmonischen-Kollisionszone daroben wird gedaempft.
+ * Tiefer = stabiler bei Akkorden, aber hohe Einzelnoten tracken schlechter. */
+#define WSOLA_SEARCH_LP_HZ 160.0f
 
 #if (WSOLA_SEARCH + 8 > GRAIN_BASE_DELAY)
 #error "WSOLA_SEARCH zu gross fuer GRAIN_BASE_DELAY"
@@ -155,23 +170,34 @@ const osThreadAttr_t defaultTask_attributes = {
 /* USER CODE BEGIN PV */
 HAL_StatusTypeDef dmaStatus;
 uint8_t codecStatus;
-int16_t adcData[BUFFER_SIZE];
-int16_t dacData[BUFFER_SIZE];
+
+/* DMA-Ziele: eigene, 256-Byte-ausgerichtete, per MPU NICHT-cachebare Region
+ * (.dma_buffer, s. Linker + MPU_Config). D-Cache ist an -> ohne diese Region
+ * saehe die CPU stale Codec-Samples / der Codec stale DAC-Werte. */
+__attribute__((section(".dma_buffer"))) int16_t  adcData[BUFFER_SIZE];
+__attribute__((section(".dma_buffer"))) int16_t  dacData[BUFFER_SIZE];
+__attribute__((section(".dma_buffer"))) uint16_t potData[9];
 
 static volatile int16_t *inBufPtr;
 static volatile int16_t *outBufPtr = &dacData[0];
 
 uint8_t dataReadyFlag = 0;
 
-uint16_t potData[9];
 float controlData[9] = {2.0f,2.0f,2.0f,2.0f,2.0f,2.0f,2.0f,2.0f,2.0f};
 
+/* je processData()-Aufruf gesammelt, portYIELD_FROM_ISR am Ende (beide Engines) */
+static BaseType_t wsWoken;
+
+#if PITCH_ENGINE == PITCH_ENGINE_GRANULAR
 /* ================= Granular-Engine - Zustand ================= */
 
-/* Gemeinsame Delayline (Dry-Historie). Die Tief-Stimme liest hier direkt, die
- * Hoch-Stimme aus der anti-alias-gefilterten Kopie grainBufUp. */
+/* Gemeinsame Delayline (Dry-Historie). Die Tief-Stimme liest die Koerner hier
+ * direkt, die Hoch-Stimme aus der anti-alias-gefilterten Kopie grainBufUp.
+ * Die WSOLA-SUCHE beider Stimmen korreliert dagegen auf grainBufCorr (stark
+ * tiefpassgefiltert) - nur die Ausrichtung, nicht die Wiedergabe. */
 static float   grainBuf[GRAIN_BUF_SIZE];
 static float   grainBufUp[GRAIN_BUF_SIZE];
+static float   grainBufCorr[GRAIN_BUF_SIZE];
 static int32_t grainWrite = 0;               /* Schreibindex, laeuft mod GRAIN_BUF_SIZE */
 static float   grainEnv[GRAIN_ENV_SIZE];     /* sin^2-Ueberblendfenster (in audioEngineInit) */
 
@@ -180,6 +206,10 @@ static float   grainEnv[GRAIN_ENV_SIZE];     /* sin^2-Ueberblendfenster (in audi
  * audioEngineInit (Q1/Q2 = Butterworth-Polguete fuer n = 4). */
 static float grLp1B0, grLp1B1, grLp1B2, grLp1A1, grLp1A2, grLp1S1, grLp1S2;
 static float grLp2B0, grLp2B1, grLp2B2, grLp2A1, grLp2A2, grLp2S1, grLp2S2;
+
+/* Suchsignal-Tiefpass fuer grainBufCorr: 2. Ordnung Butterworth (ein RBJ-
+ * Lowpass-Biquad, Q = 1/sqrt(2)), DF2T. Koeffizienten in audioEngineInit. */
+static float grScB0, grScB1, grScB2, grScA1, grScA2, grScS1, grScS2;
 
 /* Zustand einer Stimme: zwei um ein halbes Korn versetzte Lesekoepfe.
  *   phX   - Kornphase 0..1 (Tief: laeuft aufwaerts, Hoch: abwaerts)
@@ -212,6 +242,7 @@ static volatile int32_t wsDnA_rSelf, wsDnA_rRef, wsDnB_rSelf, wsDnB_rRef;   /* T
 static volatile int32_t wsUpA_rSelf, wsUpA_rRef, wsUpB_rSelf, wsUpB_rRef;   /* Hoch-Stimme, Kopf A / B */
 static volatile uint8_t wsDnA_pend, wsDnB_pend, wsUpA_pend, wsUpB_pend;
 void StartWsolaTask(void *argument);
+#endif /* PITCH_ENGINE_GRANULAR - Zustand */
 
 /* USER CODE END PV */
 
@@ -246,9 +277,14 @@ void HAL_I2SEx_TxRxCpltCallback(I2S_HandleTypeDef *hi2s) {
 	processData();
 }
 
-/* Einmalige Initialisierung der Granular-Engine (vor osKernelStart). */
+/* Einmalige Initialisierung der Pitch-Engine (vor osKernelStart). */
 void audioEngineInit(void) {
-	for (uint32_t i = 0; i < GRAIN_BUF_SIZE; i++) { grainBuf[i] = 0.0f; grainBufUp[i] = 0.0f; }
+#if PITCH_ENGINE == PITCH_ENGINE_PV
+	pv_init((float) SAMPLERATE);
+#else
+	for (uint32_t i = 0; i < GRAIN_BUF_SIZE; i++) {
+		grainBuf[i] = 0.0f; grainBufUp[i] = 0.0f; grainBufCorr[i] = 0.0f;
+	}
 
 	/* sin^2-Ueberblendfenster (Hann): eB = 1 - eA -> Summe der beiden Koepfe = 1 */
 	for (uint32_t i = 0; i < GRAIN_ENV_SIZE; i++) {
@@ -283,9 +319,26 @@ void audioEngineInit(void) {
 		grLp1S1 = grLp1S2 = grLp2S1 = grLp2S2 = 0.0f;
 	}
 
+	/* Suchsignal-Tiefpass: ein RBJ-Lowpass-Biquad @ WSOLA_SEARCH_LP_HZ,
+	 * Q = 1/sqrt(2) (Butterworth 2. Ordnung). */
+	{
+		const float w0 = 2.0f * (float) M_PI * WSOLA_SEARCH_LP_HZ / (float) SAMPLERATE;
+		const float cw = cosf(w0), sw = sinf(w0);
+		const float alpha = sw / (2.0f * 0.70710678f);
+		const float a0 = 1.0f + alpha;
+		grScB0 = (1.0f - cw) * 0.5f / a0;
+		grScB1 = (1.0f - cw) / a0;
+		grScB2 = grScB0;
+		grScA1 = (-2.0f * cw) / a0;
+		grScA2 = (1.0f - alpha) / a0;
+		grScS1 = grScS2 = 0.0f;
+	}
+#endif /* PITCH_ENGINE */
+
 	/* dataReadyFlag wird in StartDefaultTask gesetzt (erst nach osKernelStart) */
 }
 
+#if PITCH_ENGINE == PITCH_ENGINE_GRANULAR
 /* ============================================================================
  * Granular-Engine - Verarbeitung (im I2S-ISR, ausser der WSOLA-Suche)
  * ============================================================================ */
@@ -314,8 +367,10 @@ static inline float grainReadAt(const float *buf, float rp) {
  * rueckwaerts gefenstert (liest nie ueber den Schreibzeiger hinaus):
  *   Sum(a*b) / sqrt(Sum(a*a) * Sum(b*b))   -> Ergebnis in [-1, 1].
  * Pegelunabhaengig: die Suche rastet auf die beste Wellenform-AEHNLICHKEIT,
- * nicht auf die lauteste Stelle -> weniger Einrasten auf Neben-Peaks bei
- * Akkorden. Stille (kaum Energie) -> -2 (wird nie gewaehlt). */
+ * nicht auf die lauteste Stelle. 'buf' ist grainBufCorr (Such-Tiefpass), also
+ * ohne die hohen Harmonischen -> die Korrelation hat bei Akkorden weniger
+ * konkurrierende Neben-Peaks und rastet stabil auf die Bass-Periodizitaet.
+ * Stille (kaum Energie) -> -2 (wird nie gewaehlt). */
 static float grainCorr(const float *buf, int32_t a, int32_t b) {
 	int32_t m = GRAIN_BUF_SIZE - 1;
 	float ab = 0.0f, aa = 0.0f, bb = 0.0f;
@@ -396,8 +451,6 @@ static float grainWsolaSearchUp(const float *buf, int32_t rBase, int32_t rRef) {
 }
 
 /* --- WSOLA-Task-Anbindung --- */
-
-static BaseType_t wsWoken;   /* je processData()-Aufruf gesammelt, portYIELD_FROM_ISR am Ende */
 
 /* Im ISR aufgerufen: stoesst WSOLA_TASK_LEAD*Korn VOR dem Kornwechsel die Suche
  * fuer diesen Kopf an. Anker rSelf/rRef werden auf den Zustand NACH dem Wrap
@@ -497,34 +550,47 @@ void StartWsolaTask(void *argument) {
 	for (;;) {
 		ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 		int32_t s, r;
+		/* Beide Suchen korrelieren auf grainBufCorr (Such-Tiefpass), nicht auf
+		 * der breitbandigen Wiedergabe-Delayline -> stabilere Ausrichtung bei
+		 * Akkorden (Einrasten auf die Bass-Grundtoene). */
 		if (wsTake(&wsDnA_pend, &wsDnA_rSelf, &wsDnA_rRef, &s, &r))
-			gvsDown.offAn = grainWsolaSearch(grainBuf, s, r);
+			gvsDown.offAn = grainWsolaSearch(grainBufCorr, s, r);
 		if (wsTake(&wsDnB_pend, &wsDnB_rSelf, &wsDnB_rRef, &s, &r))
-			gvsDown.offBn = grainWsolaSearch(grainBuf, s, r);
+			gvsDown.offBn = grainWsolaSearch(grainBufCorr, s, r);
 		if (wsTake(&wsUpA_pend, &wsUpA_rSelf, &wsUpA_rRef, &s, &r))
-			gvsUp.offAn = grainWsolaSearchUp(grainBufUp, s, r);
+			gvsUp.offAn = grainWsolaSearchUp(grainBufCorr, s, r);
 		if (wsTake(&wsUpB_pend, &wsUpB_rSelf, &wsUpB_rRef, &s, &r))
-			gvsUp.offBn = grainWsolaSearchUp(grainBufUp, s, r);
+			gvsUp.offBn = grainWsolaSearchUp(grainBufCorr, s, r);
 	}
 }
+#endif /* PITCH_ENGINE_GRANULAR - Funktionen */
 
 /* ============================================================================
  * I2S-DMA-ISR: Sample-fuer-Sample Mix aus Dry + beiden Oktav-Stimmen.
+ * Die Oktav-Stimmen kommen entweder aus der Granular-/WSOLA-Engine (in diesem
+ * File) oder aus dem Phasenvocoder (pitchShiftPV.c) - Auswahl per PITCH_ENGINE.
  * ============================================================================ */
 void processData(void) {
 	if (!dataReadyFlag) return;
 
-	/* Preset einmal pro Block waehlen (SW_1 -> Blue, SW_2 -> Green, sonst Red) */
-	float dry, oct_down, oct_up;
+	/* Preset einmal pro Block waehlen (SW_1 -> Blue, SW_2 -> Green, sonst Red).
+	 * dryT/downT/upT = Ziel; die tatsaechlichen Mischpegel dryS/downS/upS rampen
+	 * per Sample dahin -> beim Preset-Wechsel weicher Uebergang statt Sprung
+	 * (glaettet nebenbei auch das Poti-Drehen). */
+	float dryT, downT, upT;
 	if (HAL_GPIO_ReadPin(GPIOD, SW_1_Pin)) {
-		dry = controlData[dryBlueIndex];  oct_down = controlData[downBlueIndex];  oct_up = controlData[upBlueIndex];
+		dryT = controlData[dryBlueIndex];  downT = controlData[downBlueIndex];  upT = controlData[upBlueIndex];
 	} else if (HAL_GPIO_ReadPin(GPIOD, SW_2_Pin)) {
-		dry = controlData[dryGreenIndex]; oct_down = controlData[downGreenIndex]; oct_up = controlData[upGreenIndex];
+		dryT = controlData[dryGreenIndex]; downT = controlData[downGreenIndex]; upT = controlData[upGreenIndex];
 	} else {
-		dry = controlData[dryRedIndex];   oct_down = controlData[downRedIndex];   oct_up = controlData[upRedIndex];
+		dryT = controlData[dryRedIndex];   downT = controlData[downRedIndex];   upT = controlData[upRedIndex];
 	}
+	static float dryS = 0.0f, downS = 0.0f, upS = 0.0f;
+	const float presetRampK = 0.0005f;   /* Ein-Pol/Sample, ~17 ms Uebergang. Groesser = schneller. */
 
+#if PITCH_ENGINE == PITCH_ENGINE_GRANULAR
 	const float rateDown = (1.0f - PITCH_RATIO_DOWN) / GRAIN_SIZE_DOWN;
+#endif
 	wsWoken = pdFALSE;
 
 	for (uint16_t n = 0; n < (BUFFER_SIZE / 2) - 1; n += 2) {
@@ -532,6 +598,11 @@ void processData(void) {
 		if (leftIn > 1.0f)       leftIn = 1.0f;
 		else if (leftIn < -1.0f) leftIn = -1.0f;
 
+#if PITCH_ENGINE == PITCH_ENGINE_PV
+		pv_write(leftIn);
+		float downOut = pv_read_down();
+		float upOut   = pv_read_up();
+#else
 		grainBuf[grainWrite] = leftIn;
 		float downOut = grainVoice(grainBuf, &gvsDown, rateDown, GRAIN_SIZE_DOWN);
 
@@ -546,20 +617,40 @@ void processData(void) {
 		grainBufUp[grainWrite] = y2;
 		float upOut = grainVoiceUp(grainBufUp, &gvsUp);
 
+		/* Such-Tiefpass (2. Ordnung) -> gefilterte Kopie nur fuer die WSOLA-Suche */
+		float xs = leftIn + 1.0e-18f;                    /* Denormal-Schutz */
+		float ys = grScB0 * xs + grScS1;
+		grScS1   = grScB1 * xs - grScA1 * ys + grScS2;
+		grScS2   = grScB2 * xs - grScA2 * ys;
+		grainBufCorr[grainWrite] = ys;
+
 		if (++grainWrite >= GRAIN_BUF_SIZE) grainWrite = 0;
+#endif
 
 		/* NaN/Inf-fest: sonst vergiftet ein einzelner Ausreisser via (NaN * 0)
 		 * auch das Dry-Signal (Regler auf 0 schuetzt nicht vor NaN). */
 		downOut = (downOut > -4.0f && downOut < 4.0f) ? downOut : 0.0f;
 		upOut   = (upOut   > -4.0f && upOut   < 4.0f) ? upOut   : 0.0f;
 
-		float leftOut = (leftIn * dry + downOut * oct_down + upOut * oct_up) * 2.0f;
+		/* Preset-/Poti-Rampe */
+		dryS  += (dryT  - dryS)  * presetRampK;
+		downS += (downT - downS) * presetRampK;
+		upS   += (upT   - upS)   * presetRampK;
+
+		/* Dry laeuft mit Unity durch (Regler = Pegel, Max = 0 dB); das Makeup
+		 * (PITCH_MIX_MAKEUP, 2x fuer die leisen Granular-Koerner, 1x fuer PV)
+		 * gilt NUR fuer die Wet-Stimmen. */
+		float leftOut = leftIn * 2.0f * dryS
+		              + (downOut * downS + upOut * upS) * PITCH_MIX_MAKEUP;
 		if (leftOut > 1.0f)       leftOut = 1.0f;
 		else if (leftOut < -1.0f) leftOut = -1.0f;
 		outBufPtr[n]     = (int16_t) (FLOAT_TO_INT16 * leftOut);
 		outBufPtr[n + 1] = 0;                            /* rechter Kanal stumm */
 	}
 
+#if PITCH_ENGINE == PITCH_ENGINE_PV
+	wsWoken = pv_woken_take();
+#endif
 	portYIELD_FROM_ISR(wsWoken);
 }
 
@@ -578,6 +669,14 @@ int main(void)
 
   /* MPU Configuration--------------------------------------------------------*/
   MPU_Config();
+
+  /* USER CODE: Caches AN - nach der MPU (Region 1 macht die .dma_buffer-Region
+   * nicht-cachebar). I-Cache: Instruktionen, nie DMA -> risikofrei. D-Cache:
+   * alle DMA-Ziele liegen in der nicht-cachebaren .dma_buffer-Region, sonst
+   * keine Kohaerenz-Frage. Zusammen halten sie den Phasenvocoder-Task real-time
+   * und geben Reserve fuer groessere FFT / Formantkorrektur. */
+  SCB_EnableICache();
+  SCB_EnableDCache();
 
   /* MCU Configuration--------------------------------------------------------*/
 
@@ -607,6 +706,11 @@ int main(void)
   MX_I2S2_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
+
+  /* .dma_buffer ist NOLOAD -> selbst nullen, bevor die DMA laeuft */
+  memset(adcData, 0, sizeof adcData);
+  memset(dacData, 0, sizeof dacData);
+  memset(potData, 0, sizeof potData);
 
   codecStatus = Codec_Init();
 
@@ -642,7 +746,11 @@ int main(void)
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
+#if PITCH_ENGINE == PITCH_ENGINE_PV
+  pv_start_task();
+#else
   wsolaTaskHandle = osThreadNew(StartWsolaTask, NULL, &wsolaTask_attributes);
+#endif
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -658,7 +766,8 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1) {
     /* Nach osKernelStart() unerreichbar - die Arbeit liegt im I2S-ISR
-     * (processData) sowie in wsolaTask (WSOLA-Suche) und defaultTask (Potis). */
+     * (processData), im Pitch-Engine-Task (wsolaTask ODER pvTask, s. PITCH_ENGINE)
+     * und in defaultTask (Potis). */
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -1142,6 +1251,24 @@ void MPU_Config(void)
   MPU_InitStruct.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
 
   HAL_MPU_ConfigRegion(&MPU_InitStruct);
+
+  /* USER CODE: Region 1 - die 256-Byte .dma_buffer-Region als Normal,
+   * NICHT-cachebar (TEX=1,C=0,B=0), damit adcData/dacData/potData bei
+   * eingeschaltetem D-Cache kohaerent mit DMA/Codec bleiben. */
+  extern uint32_t _sdma_buffer;
+  MPU_InitStruct.Enable           = MPU_REGION_ENABLE;
+  MPU_InitStruct.Number           = MPU_REGION_NUMBER1;
+  MPU_InitStruct.BaseAddress      = (uint32_t) &_sdma_buffer;
+  MPU_InitStruct.Size             = MPU_REGION_SIZE_256B;
+  MPU_InitStruct.SubRegionDisable = 0x00;
+  MPU_InitStruct.TypeExtField     = MPU_TEX_LEVEL1;
+  MPU_InitStruct.AccessPermission = MPU_REGION_FULL_ACCESS;
+  MPU_InitStruct.DisableExec      = MPU_INSTRUCTION_ACCESS_DISABLE;
+  MPU_InitStruct.IsShareable      = MPU_ACCESS_SHAREABLE;
+  MPU_InitStruct.IsCacheable      = MPU_ACCESS_NOT_CACHEABLE;
+  MPU_InitStruct.IsBufferable     = MPU_ACCESS_NOT_BUFFERABLE;
+  HAL_MPU_ConfigRegion(&MPU_InitStruct);
+
   /* Enables the MPU */
   HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
 
