@@ -131,14 +131,14 @@
 
 /* Preset-Indizes in controlData[] (3 Fussschalter-Presets je up/dry/down) */
 #define upRedIndex 0
-#define dryRedIndex 1
-#define downRedIndex 2
+#define dryRedIndex 2
+#define downRedIndex 1
 #define upBlueIndex 3
-#define dryBlueIndex 4
-#define downBlueIndex 5
+#define dryBlueIndex 5
+#define downBlueIndex 4
 #define upGreenIndex 6
-#define dryGreenIndex 7
-#define downGreenIndex 8
+#define dryGreenIndex 8
+#define downGreenIndex 7
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/

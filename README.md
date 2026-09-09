@@ -39,13 +39,14 @@ Full runtime model, DSP derivations and concurrency analysis:
 | Caches | **I-cache + D-cache on**; the ~200 bytes of DMA buffers live in an MPU-carved non-cacheable region (`.dma_buffer`) so there's no cache maintenance. The phase vocoder's FFT scratch stays in **DTCM** (0-wait-state, no miss latency). |
 | Channels | left channel processed, right channel muted |
 
-The 9 pots map to 3 presets × `{ up, dry, down }` gain:
+The 9 pots map to 3 presets × `{ up, down, dry }` gain (index order matches the
+pot wiring):
 
 | Foot-switch state | Preset | Pot indices (`controlData[]`) |
 |---|---|---|
-| neither | Red | up 0, dry 1, down 2 |
-| `SW_1` | Blue | up 3, dry 4, down 5 |
-| `SW_2` | Green | up 6, dry 7, down 8 |
+| neither | Red | up 0, down 1, dry 2 |
+| `SW_1` | Blue | up 3, down 4, dry 5 |
+| `SW_2` | Green | up 6, down 7, dry 8 |
 
 ---
 
