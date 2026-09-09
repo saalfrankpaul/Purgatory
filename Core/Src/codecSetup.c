@@ -1,28 +1,28 @@
 #include "codecSetup.h"
 
-uint8_t REG_CONFIG_SETTINGS[8] = {DEVICEID,		// Device ID
-									0x00,		// Power up
-									0x31,		// Mode (slave, normal Speed, pop guard enable)
-									0x09,		// ADC/DAC (disable HPF, I2s format)
-									0x00,		// Transistion (independent volume controls)
-									0x12,		// Mute right channel
-									0x00,		// DAC A Vol (0db)
-									0xFF};		// DAC B Vol (-127.5db)
+uint8_t REG_CONFIG_SETTINGS[8] = {DEVICEID,		// device ID
+									0x00,		// power up
+									0x31,		// mode (slave, normal speed, pop guard enable)
+									0x09,		// ADC/DAC (HPF off, I2S format)
+									0x00,		// transition control (independent volume controls)
+									0x12,		// mute right channel
+									0x00,		// DAC A volume (0 dB)
+									0xFF};		// DAC B volume (-127.5 dB)
 
 uint8_t Codec_Init() {
 	HAL_StatusTypeDef i2cStatus;
 
-	// Hard reset
+	// hard reset
 	Codec_Reset();
 
-	// Put Codec in power down mode before adjusting config
+	// power down the codec before adjusting config
 	i2cStatus = Codec_RegWrite(REG_POWERCONTROL, 0xA3);
 
 	if (i2cStatus != HAL_OK) {
 		return 1;
 	}
 
-	// Check device ID
+	// check device ID
 	uint8_t deviceID = 0x00;
 
 	i2cStatus = Codec_RegRead(REG_DEVICEID, &deviceID);
@@ -33,14 +33,14 @@ uint8_t Codec_Init() {
 	uint8_t regIndex;
 	uint8_t regData;
 	for (regIndex = REG_DACBVOLCONTROL; regIndex >= REG_POWERCONTROL; regIndex--) {
-		// Write array values to register
+		// write the array value to the register
 		i2cStatus = Codec_RegWrite(regIndex, REG_CONFIG_SETTINGS[regIndex - 1]);
 
 		if (i2cStatus != HAL_OK) {
 			return regIndex;
 		}
 
-		// Read back written value
+		// read the written value back
 		i2cStatus = Codec_RegRead(regIndex, &regData);
 
 		if ((i2cStatus != HAL_OK) || (regData != REG_CONFIG_SETTINGS[regIndex - 1])) {

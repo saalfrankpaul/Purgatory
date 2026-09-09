@@ -139,8 +139,8 @@ SECTIONS
     _edata = .;        /* define a global symbol at data end */
   } >RAM_D1 AT> FLASH
 
-  /* DMA-Ziel-Puffer: eigene 256-Byte-Region, per MPU nicht-cachebar gemacht
-   * (D-Cache ist an). NOLOAD -> main() memset't sie. */
+  /* DMA target buffers: own 256-byte region, made non-cacheable via the MPU
+   * (D-cache is on). NOLOAD -> main() memsets it. */
   .dma_buffer (NOLOAD) :
   {
     . = ALIGN(256);
@@ -167,9 +167,9 @@ SECTIONS
     __bss_end__ = _ebss;
   } >RAM_D1
 
-  /* DTCM: 0-Waitstate RAM @ CPU-Takt, nicht am AXI-Bus, kein DMA-Zugriff.
-   * Fuer die Hot-Buffer des Phasenvocoders. NOLOAD -> vom Startup NICHT
-   * genullt; pv_init() memset't alles selbst. */
+  /* DTCM: 0-wait-state RAM @ CPU clock, not on the AXI bus, no DMA access.
+   * For the phase vocoder's hot buffers. NOLOAD -> NOT zeroed by startup;
+   * pv_init() memsets everything itself. */
   .dtcm_bss (NOLOAD) :
   {
     . = ALIGN(8);

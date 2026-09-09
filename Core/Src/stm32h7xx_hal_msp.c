@@ -392,7 +392,20 @@ void HAL_I2S_MspInit(I2S_HandleTypeDef* hi2s)
     __HAL_LINKDMA(hi2s,hdmarx,hdma_spi2_rx);
 
     /* USER CODE BEGIN SPI2_MspInit 1 */
-
+    /* CubeMX generates the I2S pins with GPIO_SPEED_FREQ_LOW. But the master
+     * clock (PC6 = I2S2_MCK) runs at ~12 MHz (256*Fs) -> at LOW it is
+     * slew-limited / jittery -> the CS4270 delta-sigma converters get no clean
+     * time base -> idle tones (a constant tone). Raise to VERY_HIGH here; this
+     * survives an .ioc regeneration (still better to set the pins' "Maximum
+     * output speed" to Very High in CubeMX). */
+    GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull      = GPIO_NOPULL;
+    GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF5_SPI2;
+    GPIO_InitStruct.Pin       = GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_6;   /* SDI, SDO, MCK */
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+    GPIO_InitStruct.Pin       = GPIO_PIN_10 | GPIO_PIN_12;              /* CK, WS */
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
     /* USER CODE END SPI2_MspInit 1 */
 
   }

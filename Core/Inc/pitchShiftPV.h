@@ -1,12 +1,12 @@
 /*
  * pitchShiftPV.h
  *
- *  Phasengelockter Phasenvocoder-Oktaver fuer Purgatory - Alternative zur
- *  Granular-/WSOLA-Engine. Auswahl per PITCH_ENGINE (main.h).
+ *   Phase-vocoder octaver for Purgatory - alternative to the granular / WSOLA
+ *   engine, selected by PITCH_ENGINE (main.h).
  *
- *  ISR-Seite (aus processData): pv_write() je Eingangssample, pv_read_down()/
- *  pv_read_up() je Ausgangssample. Die FFT-Arbeit laeuft im pvTask, den
- *  pv_start_task() anlegt und pv_write() je Hop anstoesst.
+ *   ISR side (from processData): pv_write() per input sample, pv_read_down() /
+ *   pv_read_up() per output sample. The FFT work runs in pvTask, which
+ *   pv_start_task() creates and pv_write() wakes once per hop.
  */
 
 #ifndef PITCHSHIFTPV_H
@@ -17,11 +17,11 @@
 void  pv_init(float sampleRate);
 void  pv_start_task(void);
 
-void  pv_write(float in);        /* ISR: ein Eingangssample einspeisen */
-float pv_read_down(void);        /* ISR: ein Oktave-runter-Ausgangssample */
-float pv_read_up(void);          /* ISR: ein Oktave-hoch-Ausgangssample */
+void  pv_write(float in);        /* ISR: feed one input sample */
+float pv_read_down(void);        /* ISR: one octave-down output sample */
+float pv_read_up(void);          /* ISR: one octave-up output sample */
 
 #include "FreeRTOS.h"
-BaseType_t pv_woken_take(void);  /* ISR: gesammeltes xHigherPriorityTaskWoken holen + loeschen */
+BaseType_t pv_woken_take(void);  /* ISR: take + clear the accumulated xHigherPriorityTaskWoken */
 
 #endif /* PITCHSHIFTPV_H */

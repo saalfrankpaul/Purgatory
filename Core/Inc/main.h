@@ -53,8 +53,8 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
-void processData(void);       /* Audio-Verarbeitung, aus den I2S-DMA-Callbacks */
-void audioEngineInit(void);   /* einmalige Init der Granular-Engine, vor osKernelStart */
+void processData(void);       /* audio processing, called from the I2S DMA callbacks */
+void audioEngineInit(void);   /* one-time pitch-engine init, before osKernelStart */
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
@@ -85,19 +85,18 @@ void audioEngineInit(void);   /* einmalige Init der Granular-Engine, vor osKerne
 
 /* USER CODE BEGIN Private defines */
 
-/* Pitch-Engine-Auswahl (Compile-Time). GRANULAR = 2-Kopf-Granular/WSOLA,
- * PV = phasengelockter Phasenvocoder (pitchShiftPV.c). */
+/* Pitch engine selection (compile-time). GRANULAR = 2-head granular / WSOLA,
+ * PV = phase vocoder (pitchShiftPV.c). */
 #define PITCH_ENGINE_GRANULAR 0
 #define PITCH_ENGINE_PV       1
 #define PITCH_ENGINE          PITCH_ENGINE_PV
 
-#define PITCH_RATIO_DOWN   0.5f           /* eine Oktave runter */
-#define PITCH_RATIO_UP     2.0f           /* eine Oktave hoch   */
+#define PITCH_RATIO_DOWN   0.5f           /* one octave down */
+#define PITCH_RATIO_UP     2.0f           /* one octave up   */
 
-/* Makeup-Gain auf die Wet-Stimmen (nicht auf dry). Die Granular-Stimmen kommen
- * fensterbedingt gedaempft heraus (~0.5-0.7x) -> 2x. Der Phasenvocoder skaliert
- * seine Oszillatoren selbst auf Unity und hat eigene Stimmen-Gains + Soft-
- * Clipper -> 1x. */
+/* Makeup gain on the wet voices only (not dry). Granular voices come out
+ * window-attenuated (~0.5-0.7x) -> 2x. The phase vocoder scales its oscillators
+ * to unity itself and has its own per-voice gain + soft clipper -> 1x. */
 #if PITCH_ENGINE == PITCH_ENGINE_PV
 #define PITCH_MIX_MAKEUP   1.0f
 #else
