@@ -143,9 +143,10 @@ The ADC DMA IRQ is at a lower urgency and does no application work
 ## 4. Execution model — three contexts
 
 Shown for `PITCH_ENGINE_GRANULAR`. With `PITCH_ENGINE_PV` the middle context is
-`pvTask` instead of `wsolaTask` and the ISR's per-sample body is just
-`pv_write(leftIn)` + `pv_read_down()` + `pv_read_up()` (§7.2); `defaultTask` and
-the I/O framing are identical.
+`pvTask` instead of `wsolaTask`, and the ISR feeds the input block
+(`inputSample` + `pv_write` per sample), renders both voices once
+(`pv_render`, §7.5b), then mixes; `defaultTask` and the I/O framing are
+identical.
 
 ```
 ┌─ I2S DMA IRQ (prio 5, ~42 µs period) ────────────────────────────────────────┐
@@ -417,38 +418,40 @@ this lap. No lock on the buffers themselves is needed.
 
 Selected at compile time with `PITCH_ENGINE PITCH_ENGINE_PV` in
 [`../Core/Inc/main.h`](../Core/Inc/main.h). When it is active, the entire granular
-block in `main.c` (`grainBuf*`, `GrainVoiceState`, `grainVoice[Up]`,
-`grainWsolaSearch*`, `wsolaArm`, `StartWsolaTask`) is `#if`'d out, and
-`audioEngineInit` / `processData` / the RTOS thread creation take their PV
-branches instead. The two engines never coexist in one binary. Everything below
-lives in `pitchShiftPV.c`, wrapped in `#if PITCH_ENGINE == PITCH_ENGINE_PV`.
+block in `main.c` is `#if`'d out, and `audioEngineInit` / `processData` / the RTOS
+thread creation take their PV branches instead. Everything below lives in
+`pitchShiftPV.c`, wrapped in `#if PITCH_ENGINE == PITCH_ENGINE_PV`.
+
+The numbers quoted in this section come from hardware recordings (dry input +
+octave output, analysed offline) and from an offline replay of the tracker on
+those recordings; see §7.9.
 
 ### 7.1 Why this shape
 
 The granular engine time-shifts one lag for the whole signal; on a chord no
 single lag aligns every note (§6.2, §11). Per-partial tracking handles polyphony
 natively. Analysis is a phase vocoder (4096 FFT, instantaneous frequency per
-bin); synthesis is additive (an oscillator per tracked partial). The long
+peak); synthesis is additive (an oscillator per tracked partial). The long
 analysis window resolves low drop-tuned harmonics but, being all past samples,
-costs no output latency — only the ~1-hop staleness of the parameters.
+costs no output latency — only the ~1-hop staleness of the parameters. What it
+does cost is the **window fill** at a note's start (§7.5).
 
 ### 7.2 Data flow
 
 ```
- ISR (processData)                     pvTask (prio 16, static 6 KB stack)
- ─────────────────                     ──────────────────────────────────
- pv_write(leftIn):                     ulTaskNotifyTake(pdTRUE, ∞)
-   pvInRing[pvW++ & 16383] = in        while (pvHopDone != pvHopReady):
-   every PV_HOP'th sample:               if lag > PV_MAX_BACKLOG: skip ahead (resync)
-     pvHopReady++                        pvHopDone++
-     vTaskNotifyGiveFromISR ───────►      pv_process_hop(pvHopDone·PV_HOP):
-                                            4096 analysis FFT
-                                            peaks → match/birth/kill pvTrk[]
- pv_read_down()/up()  (per sample):         set each track's oFr*, oTg*
-   pv_osc_tick(dn): Σ over pvOscList:        (oTg* also gets the per-partial EQ)
-     oAm += (oTg−oAm)·PV_AMP_K               build pvOscList = loudest ≤PV_OSC_MAX
-     oPh += oFr; wrap; Σ += oAm·sin_lut(oPh)   tracks (score hysteresis)      ──┐
-   return softclip(Σ · PV_GAIN_{DOWN,UP})   ◄─────────────────────────────────┘ params
+ ISR (processData, per I2S block)        pvTask (prio 16, static 6 KB stack)
+ ────────────────────────────────        ──────────────────────────────────
+ per input sample: pv_write(in)          ulTaskNotifyTake(pdTRUE, ∞)
+   pvInRing[pvW++ & 16383] = in          while (pvHopDone != pvHopReady):
+   every PV_HOP'th sample:                 if lag > PV_MAX_BACKLOG: skip ahead (resync)
+     pvHopReady++                          pv_process_hop(pvHopDone·PV_HOP):
+     vTaskNotifyGiveFromISR ───────►         4096 analysis FFT, |X|², noise level
+                                             long-window feed (+ refresh every 16 hops)
+ once per block: pv_render(dn, up, ns)       peaks (+ close-pair split / injection)
+   per listed track and voice:               match / birth / kill pvTrk[]
+     oAm += (oTg−oAm)·PV_AMP_K               oFr*, oTg* (attack comp, EQ)
+     oPh += oFr; wrap; Σ += oAm·sin_lut      pvOscList = loudest ≤ PV_OSC_MAX
+   gain, clipper statistics, soft clip   ◄──────────────────────── params
 ```
 
 `pv_woken_take()` hands the accumulated `xHigherPriorityTaskWoken` back to
@@ -456,214 +459,239 @@ costs no output latency — only the ~1-hop staleness of the parameters.
 
 ### 7.3 Parameters
 
-| | value | reason |
+| | value | |
 |---|---|---|
-| `PV_ANA` | **4096** (~12 Hz/bin) | analysis FFT + Hann. Drop-tuned low strings (~60 Hz fundamental, harmonics ~60 Hz apart) need ~4096 to be resolved / peak-detected at all. All past samples → **no output latency**, only ~1-hop parameter staleness. A shorter window fills faster (snappier attack) and only costs selectivity — frequency comes from the phase advance, not the bin grid. |
-| `PV_HOP` | **128** (~2.7 ms) | analysis / track-update period. Power of two (`pv_write` tests `pvW & (PV_HOP-1)`). Smaller → fresher params. Can sit *below* the per-hop compute budget — `PV_MAX_BACKLOG` (§7.7) keeps latency bounded and the analysis just runs at whatever rate the CPU sustains. |
-| `PV_MAX_BACKLOG` | **3** | drain-loop skip-ahead threshold (§7.7): more than this many hops behind → jump to ~1 hop of lag + resync. Bounds PV latency to ~`PV_MAX_BACKLOG · PV_HOP / fs`. |
-| `PV_ANA_BINS` | `PV_ANA/2+1` = 2049 | analysis packed-spectrum size |
-| `PV_MAX_TRK` / `PV_TRK_TOL_BINS` / `PV_TRK_MISS` / `PV_TRK_KILL` | 64 / 1.0 / 6 / 18 | max tracked partials / steady-state frequency match tolerance (analysis bins) / *processed* hops without a match before amplitude → 0 / before the slot is freed. Resync/skipped hops don't tick the miss counters. |
-| `PV_TRK_YOUNG_HOPS` / `PV_TRK_YOUNG_TOL` | 8 / 2.5 | for the first N hops after birth the match tolerance is `PV_TRK_TOL_BINS · PV_TRK_YOUNG_TOL` — covers the still-settling frequency estimate of a fresh (esp. low) partial so it isn't lost + reborn mid-attack (§7.5). `0` = off. |
-| `PV_OSC_MAX` | **32** | hard cap on oscillators the ISR synthesises per hop (task keeps the loudest into `pvOscList`). ISR cost ≈ `2·PV_OSC_MAX` sines/sample. Overrun the I2S callback and audio hangs. `-O0` ≈ 20, `-Og` ≈ 32–40. |
-| `PV_AMP_SCALE` | `4/PV_ANA` | analysis magnitude (`≈ A·PV_ANA/4`, lobe-corrected) → oscillator amplitude `A` |
-| `PV_AMP_K` | 0.1 | per-sample one-pole coefficient for the oscillator amplitude ramp (~1 ms; ~0.02 ≈ 5 ms softer). Click-free either way — tracks are born at phase 0. |
-| `PV_OSC_NYQ` | 3.04 rad/sample | a partial whose shifted frequency reaches this is muted for that voice (alias guard, just under π) |
-| `PV_SIN_N` | 2048 | sine LUT size (`PV_SIN_N+1` entries in DTCM, linear-interpolated). Sets interpolation-distortion floor, not pitch. |
-| `PV_EQ` / `PV_EQ_N` / `PV_EQ_FLO_HZ` / `PV_EQ_FHI_HZ` | 1 / 32 / 25 / 12000 | per-partial "formant" EQ on / LUT points / log-frequency span (Hz). Control points `cpDn`/`cpUp` in `pv_init`. |
-| `PV_OUT_GAIN` / `PV_GAIN_DOWN` / `PV_GAIN_UP` | 2.0 / 1.0 / 1.0 | master × per-voice drive into the soft clipper; voice balance is done in the EQ curves |
-| `PV_PEAK_FLOOR_REL` | 0.01 | base fraction of the frame max a bin must exceed to be a peak. The effective floor is per-bin (`PV_FLOOR_TILT`). |
-| `PV_FLOOR_TILT` / `PV_FLOOR_LO_HZ` / `PV_FLOOR_HI_HZ` / `PV_FLOOR_LO_MULT` / `PV_FLOOR_HI_MULT` | 1 / 400 / 2500 / 0.02 / 3.0 | frequency-weighted peak floor: `pvBinFloor[k] = PV_PEAK_FLOOR_REL · g(k)`, `g` log-interpolated from `LO_MULT` at `LO_HZ` to `HI_MULT` at `HI_HZ`. Sensitive low (catch `f0` early), strict high (kill churn). See §7.4. `PV_FLOOR_TILT 0` = flat. |
-| `PV_IRING` | 16384 | input ring — past `PV_ANA` + task-burst slack |
-| `PV_TRIG_EXACT` | 0 | 1 = exact `atan2f` in analysis instead of the Rajan approximation (A/B test) |
-
-DC (bin 0) and Nyquist are forced to zero — for guitar they carry
-nothing. Analysis loops run `k = 1 .. PV_ANA_BINS-2`.
+| `PV_ANA` | **4096** (~12 Hz/bin) | analysis FFT + Hann. Drop-tuned low strings need ~4096 to be resolved at all. All past samples → no output latency, but a new note takes ~half the window (~43 ms) to reach half level (§7.5). |
+| `PV_HOP` | **128** (~2.7 ms) | analysis period, power of two. Must fit its cycle budget (~1.28 M cycles at 480 MHz): then `pvDiag.lagMax` is 1 and the parameters are ~1 hop old. |
+| `PV_MAX_BACKLOG` | 3 | drain-loop skip-ahead threshold (§7.7) — a safety net, not an operating mode. |
+| `PV_PEAK_FLOOR_REL`, `PV_FLOOR_*` | 0.01; 50 Hz / 2.5 kHz; ×0.01 / ×3 | frequency-weighted relative floor (§7.4) |
+| `PV_NOISE_REL` / `PV_ABS_FLOOR_AMP` / `PV_BIRTH_HYST` | 5 / 1e-4 (−80 dBFS) / 2 | noise floor and birth hysteresis (§7.4) |
+| `PV_HIRES_SPLIT`, `PV_HR_*`, `PV_INJECT_LIMIT`, `PV_STOP_*` | on | close-pair split and its gates (§7.5d) |
+| `PV_MAX_TRK` / `PV_TRK_TOL_BINS` / `PV_TRK_MISS` / `PV_TRK_KILL` | 64 / 1.0 / 6 / 18 | tracks / match tolerance (bins) / processed hops without a match before amplitude → 0 / before the slot is freed |
+| `PV_TRK_YOUNG_HOPS` / `PV_TRK_YOUNG_TOL` | 16 / 3.0 | wider match tolerance during a partial's first hops |
+| `PV_BIRTH_PHASE` | 1 | new oscillators start at the partial's measured phase (§7.5) |
+| `PV_ATTACK_COMP`, `PV_AC_*` | 1; cap 10, from ratio 1.15, until 90 % fill | attack compensation (§7.5) |
+| `PV_OSC_MAX` | 32 | oscillators the ISR runs (the loudest tracks) — hard cap on ISR load |
+| `PV_SIN_N` | 2048 | sine LUT (linear interpolation, error ~−130 dB) |
+| `PV_AMP_K` | 0.1 | per-sample amplitude one-pole (~1 ms); new oscillators start at amplitude 0, so no click |
+| `PV_OSC_NYQ` | 3.04 rad/sample | a partial shifted past this is muted for that voice |
+| `PV_OUT_GAIN` / `PV_GAIN_DOWN` / `PV_GAIN_UP` | 1.0 / 1.0 / 1.0 | drive into the per-voice soft clipper (§9) |
+| `PV_EQ`, `PV_EQ_*` | on, 32 points, 25 Hz … 12 kHz | per-partial EQ (§7.5c) |
+| `PV_TRIG_EXACT` | 0 | 1 = libm `atan2f` instead of the polynomial (A/B) |
 
 ### 7.4 Analysis — once per hop
 
-For frame ending at `pvHopDone·PV_HOP`, window `pvInRing[start..start+PV_ANA]`
-(`start = endSample − PV_ANA`) into `pvFrame`, forward `arm_rfft_fast_f32` with the
-`PV_ANA` instance `pvFftA`. Then per analysis bin `k` (`1 .. PV_ANA_BINS−2`):
+The frame ending at `pvHopDone·PV_HOP` is windowed (periodic Hann) and
+transformed (`arm_rfft_fast_f32`, `PV_ANA`). Then:
 
-* `pvMag[k] = √(re²+im²)` (HW `VSQRT`), `pvPhase[k] = pv_atan2f(im, re)` (Rajan
-  approx, ~0.0015 rad / −56 dB — fine for the frequency estimate and the
-  identity round-trip), track `maxMag`.
-* On a **resync hop** (§7.7 backlog cap): stop here — copy `pvPhase → pvPrevPhase`
-  and return. The skipped hops make the next inter-hop delta valid again.
-* **Instantaneous frequency** from the inter-frame phase advance:
-  `dphi = pvPhase[k] − pvPrevPhase[k] − k·PV_EXP_ADV`, wrapped to `(−π, π]` with a
-  single `floorf`, then `pvFreq[k] = k·2π/N + dphi/HOP` (rad/sample).
-  `PV_EXP_ADV = 2π·HOP/PV_ANA` is the phase a bin-centre sinusoid should advance in
-  one hop. `pvPrevPhase[k] = pvPhase[k]` for next time.
-* **Peak flags** (`pvBinPeak`): local max over ±2 bins
-  (`m > k±1`, `m > k±2`, with `≥` on the upper side) and `m > maxMag·pvBinFloor[k]`.
-  `pvBinFloor[]` is a per-bin threshold built once in `pv_init` (`PV_FLOOR_TILT`):
-  `PV_PEAK_FLOOR_REL·0.02` below 400 Hz, log-ramping to `·3.0` above 2.5 kHz.
-  Rationale: in a pluck the harmonics build faster than the fundamental and the
-  broadband transient inflates `maxMag`, so a flat relative floor lets the
-  harmonics register first. For the **down** voice that's an audible octave error
-  — it halves only `2f0, 3f0…` → lowest synthesised partial `f0` → sounds an
-  octave high until `f0` is finally tracked and `f0/2` appears. The low-end
-  sensitivity catches `f0` in its first hop with energy; the strict top still
-  suppresses HF churn.
+* **|X|² for every bin** (DC and Nyquist forced to 0) and the frame maximum. No
+  sqrt or phase per bin — that was the hop's main cost: computing |X|, `atan2`
+  and the instantaneous frequency for all 2049 bins took ~3.4 M cycles at `-Og`
+  against a budget of ~1.28 M, so the backlog cap skipped about two hops in three
+  (parameters several hops old, tracking updated only every few hops).
+* **Noise level** = median of 64 bins spread over the spectrum (a chord leaves
+  most bins at the noise). A peak must exceed it by `PV_NOISE_REL` (amplitude),
+  and at least `PV_ABS_FLOOR_AMP`. Without it the relative floor sank with the
+  noise in silence: ~43 phantom tracks alive (replay). **Birth hysteresis:** a peak
+  may continue a track down to that floor but must be `PV_BIRTH_HYST`× above it to
+  start one (hardware: births/deaths kept climbing in silence before).
+* **Peaks**: local maximum over ±2 bins and above
+  `max(maxMag²·pvBinFloor[k], noise floor)`. `pvBinFloor` is the
+  frequency-weighted relative floor (`PV_FLOOR_TILT`): sensitive low (catch `f0`
+  early — otherwise the down voice halves only `2f0, 3f0 …` and sounds an octave
+  high during the attack), strict high (kills HF churn).
+* **Per peak only**: parabolic refine of the amplitude on √|X|² of bins k−1..k+1
+  (lobe-corrected, `pv_hann_lobe`); **instantaneous frequency** from the phase
+  advance over one hop, `arg(S_k·conj(Sprev_k)) − k·PV_EXP_ADV` wrapped, divided
+  by `PV_HOP` (sub-bin exact); **phase at the frame start**
+  `arg(S_k) − (ω − ω_k)·PV_ANA/2` (for the birth phase). `pv_atan2f` is an
+  Abramowitz & Stegun 4.4.49 polynomial (~1e-7 rad in float); the earlier Rajan
+  approximation's ~0.0015 rad error was ~0.1 Hz of per-hop frequency jitter, and
+  newlib-nano's `atan2f` is slow.
+* The previous spectrum is kept (`pvPrevSpec`) for the next hop's phase advance;
+  a resync hop (§7.7) only refreshes it.
 
-### 7.5 Tracking — `pv_process_hop`, once per hop
+### 7.5 Tracking — once per hop
 
-After the peak flags:
+1. **Match** each peak to the nearest active track within `PV_TRK_TOL_BINS`
+   (1 bin), or `·PV_TRK_YOUNG_TOL` during a track's first `PV_TRK_YOUNG_HOPS` (a
+   fresh low partial's estimate jitters until the window fills). Unmatched peak
+   → **birth** (if it passes the birth hysteresis): amplitude 0, phase per
+   `PV_BIRTH_PHASE`, `__DMB()`, then `active = 1`. Unmatched track → `miss++`; at
+   `miss > PV_TRK_MISS` its target goes to 0 (the ISR rings it down), at
+   `PV_TRK_KILL` the slot is freed.
+2. **Birth phase** (`PV_BIRTH_PHASE 1`): the input phase at the sample the ISR is
+   about to play, `θ = φ0 + ω·(pvW − frameStart)`, continued as `cos(ratio·θ)`.
+   With phase 0 for every partial, all partials of a strum peaked together in the
+   first sample. (The clipper peaks seen on strums turned out to be gain
+   staging, §9, not this — but natural phase relations are kept.)
+3. **Attack compensation** (`PV_ATTACK_COMP`). A Hann window that has seen a new
+   note for a fraction x of its length shows `r(x) = x − sin(2πx)/(2π)` of the
+   final magnitude (−40 dB at 10 ms, −22 dB at 20 ms, −6 dB at 43 ms). For a
+   partial born last hop, the magnitude ratio of its first two hops gives x (table
+   `pvAcG`; a steady partial has ratio 1, ratios below `PV_AC_G_MIN` are not
+   treated as a fill); from then on its target is divided by `r(x)` (capped at
+   `PV_AC_MAX`) and x advances one hop per hop until `PV_AC_X_END`. Hardware: the
+   delay of the up voice to half level, over the dry, went from ~47 ms to ~26 ms.
+4. **Targets** per live track: `oFrDn = freq·0.5`, `oFrUp = freq·2` (0 = muted
+   past `PV_OSC_NYQ`), `oTg* = amp·PV_AMP_SCALE` (·attack comp) `·pv_eq_lut()`.
+5. **Shortlist** `pvOscList`: the ≤ `PV_OSC_MAX` tracks with the highest
+   `max(oTg*, oAm*)`; last hop's members get ×1.6 (hysteresis); a track re-entering
+   the list has its phase advanced over the hops it sat out. `memcpy`, `__DMB()`,
+   then `pvOscN`.
 
-1. **Peak list**: for each `pvBinPeak[k]`, parabolic sub-bin refine on
-   `pvMag[k−1..k+1]` (offset `d` clamped `±0.5`), `pvPkFreq = pvFreq[k]` (already
-   sub-bin-exact from the phase advance), `pvPkAmp = pvMag[k] / pv_hann_lobe(d)`
-   (lobe-corrected true amplitude, `≈ A·PV_ANA/4`; `pv_hann_lobe` is a parabolic
-   approximation of the Hann main lobe).
-2. **Match** each peak to the nearest active `pvTrk[]` track within tolerance —
-   `PV_TRK_TOL_BINS` (1.0 bin) once settled, but `· PV_TRK_YOUNG_TOL` (2.5×) for
-   the track's first `PV_TRK_YOUNG_HOPS` (8) hops, because a fresh low partial's
-   phase-advance frequency estimate jitters ±2–3 bins until the window fills — a
-   tight tolerance there loses the peak, the track dies and is reborn, and the
-   octave flickers through the attack. "Closest eligible wins" still prevents
-   mismatches when a nearer peak exists. Unmatched peak → **birth** a track:
-   `oPh* = 0` (the sine starts at a zero crossing → click-free regardless of ramp
-   speed; every partial born the same hop starting at phase 0 also makes a sharp
-   `t = 0` impulse → pluck-like attack), `oAm* = oTg* = oFr* = 0`, `age = 0`,
-   `__DMB()`, then `active = 1`. Unmatched track → `miss++`; at
-   `miss > PV_TRK_MISS` (6) its target amplitude is set to 0 (the ISR rings it
-   down), at `miss ≥ PV_TRK_KILL` (18) `active = 0`. `PV_MAX_TRK` = 64.
-3. **Set oscillator targets** for each live track: `oFrDn = freq·0.5`,
-   `oFrUp = freq·2` (rad/sample; set to 0, muting the track for that voice, if
-   `≥ PV_OSC_NYQ` = 3.04 — alias guard), `oTg* = pvPkAmp·PV_AMP_SCALE`
-   (`= 4/PV_ANA`) `· pv_eq_lut(pvEq{Dn,Up}, oFr*)` — the per-partial EQ (§7.5c) is
-   folded straight into the target amplitude, so the ISR never sees it.
-4. **Build `pvOscList`** — the ≤`PV_OSC_MAX` loudest tracks by
-   `score = max(oTg*, oAm*)`. **Hysteresis**: a track already in the list last hop
-   gets `score · 1.6`, so membership doesn't flicker hop-to-hop. A track
-   *re-entering* the list has its phase advanced by `oFr* · (gap · PV_HOP)` to
-   catch up the hops it sat frozen (otherwise the phase jump clicks). `pvOscDrop`
-   counts drops. `memcpy` into `pvOscList`, `__DMB()`, then publish `pvOscN`.
+The task only writes `oFr*`, `oTg*`, `active`, `pvOscList`/`pvOscN`, and (at
+birth, before `active`, or on list re-entry) `oPh*`/`oAm*`.
 
-The task **only** writes `oFr*`, `oTg*`, `active`, `pvOscList`/`pvOscN`, and (at
-birth, before `active`) `oPh*`/`oAm*`. Everything else about the oscillators is
-the ISR's.
+**Latency in practice.** The window fill dominates: on hardware the up voice
+reaches half its level ~40–48 ms after the dry without attack compensation and
+~26 ms with it, at every pitch (it is the same fill law). Low notes feel later
+because their own attack is slower and their harmonics (only f0 apart) need
+~25–50 ms of signal to be resolvable at all. The parameter age (~1 hop) and the
+I/O (~0.6 ms incl. the codec filters) are small next to that.
 
 ### 7.5b Synthesis — the oscillator bank, in the ISR
 
-`pv_read_down()` / `pv_read_up()` each call `pv_osc_tick(dn)` once per output
-sample. It reads `pvOscN`, `__DMB()`s (acquire the task's list + track writes),
-then walks `pvOscList` — for each still-`active` track:
+`processData` first feeds the whole input block (`pv_write` per sample), then
+calls `pv_render(dn, up, ns)` once. It reads `pvOscN`, `__DMB()`s, then per listed,
+still-active track runs one loop per voice over the block
+(oscillator-outer / sample-inner, state in registers):
 
 ```
-oAm += (oTg − oAm) · PV_AMP_K          // one-pole amplitude smoother (~1 ms, PV_AMP_K = 0.1) — click-free birth/death
-oPh += oFr;  if (oPh ≥ 2π) oPh −= 2π   // single-subtract wrap (oFr < PV_OSC_NYQ < 2π)
-Σ  += oAm · pv_sin_lut(oPh)            // (PV_SIN_N+1)-entry sine LUT in DTCM, linear-interpolated
+oAm += (oTg − oAm) · PV_AMP_K
+oPh += oFr;  if (oPh ≥ 2π) oPh −= 2π
+out[s] += oAm · pv_sin_lut(oPh)
 ```
 
-Returns `pv_softclip(Σ · PV_GAIN_{DOWN,UP})` — a tanh-Padé soft clipper per voice
-(the master `PV_OUT_GAIN` drives into it, catching the phase-0-birth peaks
-without hard clipping and adding a little saturation). No window, no OLA, no
-ring, no read gate — **output latency is only
-the parameter age**: the params for a sample played at time `t` came from the
-analysis ending `~[½..1½]·PV_HOP` before `t`, bounded by the backlog cap (§7.7)
-to `~PV_MAX_BACKLOG·PV_HOP` — a few ms at `PV_HOP 128` — and ~0 on a held note.
-Below `pvSteady` (task still in startup backlog) `pv_osc_tick` returns 0.
+then per sample gain, clipper statistics and `pv_softclip` (tanh-Padé). The
+earlier per-sample `pv_read_down/up` re-loaded every track's state per sample and
+cost ~110 cycles per oscillator-sample at `-Og` (`isrMax` ~14 000 of ~20 000 —
+most of the CPU, which is why the task missed its budget); block rendering and
+`-O2` for this file brought `isrMax` below 10 000. Below `pvSteady` (startup
+backlog) the voices are silent.
 
-Cost: `pvOscN` (≤ `PV_OSC_MAX` = 32) iterations, ~25 cycles each, ×2 voices, per
-sample — hard-capped regardless of how many partials are live. `pvTrkActive` /
-`pvOscN` are debug globals. `pv_sin_lut` and `pv_softclip` are
-`__attribute__((always_inline))`: at `-O0` a plain `static inline` becomes a real
-`bl` per oscillator per sample and the I2S callback overruns (audio "hangs",
-looping the last buffer).
-
-**Race safety** (single Cortex-M7, ISR preempts task): `active`, `pvOscN` and the
-`float` params are naturally-aligned → atomic writes, never torn. Birth writes
-`oPh*`/`oAm*` into a slot the ISR is skipping (`active == 0`), then `__DMB()`,
-then `active = 1`; the ISR's `__DMB()` after reading `pvOscN` pairs with it. A
-mid-`pv_process_hop` tick just blends a few old and new track targets for one
-sample — inaudible (params move slowly).
-
-### 7.5c Per-partial EQ (`PV_EQ`, default **1**)
+### 7.5c Per-partial EQ (`PV_EQ`)
 
 Shifting every partial by 0.5×/2× drags the guitar's body/pickup resonances with
-it — the down octave goes dull, the up octave thin ("chipmunk"). Because each
-partial is synthesised on its own, a fixed **gain-vs-frequency curve per voice**
-fixes it for free: `pv_init` builds `pvEqDn` / `pvEqUp` (32-point LUTs over
-log-frequency, 25 Hz … 12 kHz) by log-interpolating the `{Hz, gain}` control
-points `cpDn` / `cpUp`. `pv_eq_lut` (one `log2f` + lerp) is evaluated once per
-track per hop **in the task** and multiplied into `oTg*` (step 3 above), so the
-ISR cost is zero. Down curve: sub cut, low-mid warmth. Up curve: strong low-mid
-boost, progressive HF tame. Tune the control points by ear.
+it — the down octave goes dull, the up octave thin. A fixed gain-vs-frequency
+curve per voice (`pvEqDn` / `pvEqUp`, 32-point LUT over log-frequency, built in
+`pv_init` from the `cpDn` / `cpUp` control points) is applied to each track's
+target in the task (`pv_fast_log2` + lerp), so the ISR cost is zero.
 
-The earlier low-mixed **STFT residual** layer (broadband remainder through an
-inverse-FFT/OLA base layer) was **removed** — it ran ~40 ms behind the
-oscillators and trailed audibly on transients. History is in git.
+### 7.5d Close pairs — the long-window split (`PV_HIRES_SPLIT`)
 
-### 7.6 Debug globals
+Two partials closer than ~3 bins (~35 Hz) share one lobe of the 4096 window: one
+peak, its frequency pulled toward the stronger, its level beating at the
+difference frequency — audible as warble. Hardware, open C plus B3 on the G
+string (B3 246.9 / C4 261.6 Hz, 1.25 bins apart): up voice B3 +32 cents, C4
+−11 cents, both lines smeared; down voice B3 35 dB too quiet. Every other partial
+of the chord was within ±0.3 cents.
 
-`pvMaxLag` (peak `pvHopReady − pvHopDone` ever seen — should sit at
-~`PV_MAX_BACKLOG`, not keep rising), `pvOverrunCnt` (backlog-cap skips — 1 at
-startup normal; a steady climb just means `PV_HOP` is below the compute budget,
-which is a valid choice), `pvHopCyc` / `pvHopCycMax` (cycles for the last *full*
-hop vs `PV_HOP·480e6/SAMPLERATE`), `pvTrkActive` (live partials), `pvOscN`
-(oscillators the ISR is running, ≤ `PV_OSC_MAX`), `pvOscDrop` (times a track fell
-out of the shortlist — climbing = churn, listen for buzz).
-`PV_TRIG_EXACT` swaps `pv_atan2f` for `libm`.
+**Long-window analysis.** The input is low-passed (two biquads, 4th-order
+Butterworth) and decimated as it streams in — `pv_hr_feed` filters only the
+samples that arrived since the last hop — into a 512-sample ring per band. Every
+`PV_HR_EVERY` (16) hops `pv_hr_refresh` windows the last `PV_HR_N` (448)
+decimated samples (Hann), runs a 512-point rfft and lists the peaks (±2-bin local
+maxima, `PV_HR_REL` of the band's strongest, ≥ `PV_HR_ABS_AMP`, parabolic refine):
+
+| band | low-pass | decimation | rate | window | grid | covers |
+|---|---|---|---|---|---|---|
+| 0 | 500 Hz | /32 | 1.5 kHz | 299 ms | 2.9 Hz | < 450 Hz |
+| 1 | 1 kHz | /16 | 3 kHz | 149 ms | 5.9 Hz | 450 … 900 Hz |
+
+**Split.** A 4096 peak below 900 Hz with ≥ 2 unused long-window peaks within
+`PV_HR_WIN_BINS` (2 bins) is replaced by one sub-peak each: the long-window
+frequency as it is, the lobe's amplitude shared by the long-window power ratio.
+**Injection:** long-window peaks no 4096 peak accounts for (a weaker partner is
+no ±2-bin local maximum) are added, limited to `PV_INJECT_LIMIT` × the local 4096
+magnitude and subject to the same relative and noise floors as every peak (an
+earlier version without the floors produced periodic idle noise at the refresh
+rate).
+
+**Gates** — each fixes a problem the split caused on hardware:
+
+| gate | condition → plain 4096 peak, no injection | problem it fixes |
+|---|---|---|
+| young (`PV_HR_YOUNG_RATIO`) | long-window amplitude in the lobe < 0.5 × the 4096 lobe's | a new note is still mostly absent from the long window, whose frequency for it is biased → undertones at chord changes |
+| transition (`PV_HR_MOVE_LO/HI`) | a long-window peak in the lobe is new, or changed since the previous refresh by > ×1.1 up or down (band 0) / rose by > ×1.2 (band 1) | on a quick change between close notes (C3 ↔ D3, 1.3 bins) the old note still fills the long window, passes the young gate, and the lobe was split onto the **old** frequency: the voice stayed on the previous note for 130–160 ms, longer the lower the note. Band 1 has no fall test: its partials beat by more than 10 % per refresh, and a fall test there undid the pair fix. |
+| stop (`PV_STOP_*`) | strongest bin < 0.25 × its ~150 ms peak hold | the long window holds a stopped note for ~300 ms → ghost octave after stopping |
+
+Results on hardware (same chord): up B3 −0.6 cents, C4 −0.5 cents; down B3
++0.8 cents at normal level. Replay of the C3 ↔ D3 passage: worst note change
+203 ms with the split and the young gate only, 64 ms with the transition gate —
+the same as without the split. Cost: ~+9 KB flash (512-point tables + code),
+a few % of the hop.
+
+### 7.6 Diagnostics (`pvDiag`)
+
+One struct, a Live Expression in the debugger. It lives in DTCM, which the
+D-cache does not cover, so the debugger sees current values (globals in cached
+AXI RAM showed stale memory). "Recent" fields reset every `PV_DIAG_WINDOW` (1024)
+hops (~2.7 s).
+
+| field | meaning | healthy |
+|---|---|---|
+| `hopCyc`, `hopCycMax` | last / recent worst full hop, wall-clock cycles incl. ISR preemption | < ~1.2 M |
+| `cycFft`, `cycPeaks`, `cycTrk` | split of the last hop: window + FFT / |X|², noise, peaks, split / matching, targets, shortlist | |
+| `lagMax`, `skips` | recent worst backlog / backlog-cap skips since boot | 1 / not climbing |
+| `isrLast`, `isrMax`, `isrAvg` | I2S callback cycles (budget ~20 000 for 2 samples) | `isrMax` < ~12 000 |
+| `trkActive`, `oscN`, `oscDrop` | active tracks / oscillators the ISR runs / shortlist drops since boot | |
+| `births`, `deaths`, `jumps` | since boot; `jumps` = a settled track moved > 0.5 bin in one hop | not climbing in silence |
+| `peaks`, `peaksCapped` | peaks in the last hop / beyond the 64-entry list | `peaksCapped` 0 |
+| `noisePpm` | noise level (median bin) as partial amplitude, ppm of full scale | |
+| `hrN`, `splits`, `injected`, `hrYoung`, `hrMoving`, `stopped` | long-window list size / split lobes / injected peaks / lobes held back by the young / transition gate / stop state | |
+| `clipInDn/Up`, `clipCntDn/Up` | recent peak into the soft clippers / samples above 1.0 | < ~0.5 / 0 |
+| `inPeak`, `outPeak`, `adcClips`, `limGain` | recent input peak / mix peak before the limiter / input samples at ADC full scale / lowest limiter gain (§9) | < ~0.5 / < 1 / 0 / 1.0 |
 
 ### 7.7 Concurrency
 
 | State | Written by | Read by | Protection |
 |---|---|---|---|
 | `pvInRing` | ISR (`pv_write`) | task | task only reads frames whose hop boundary `pvHopReady` already counted; `__DMB()` release before `pvHopReady++`, acquire at the top of `pv_process_hop` |
-| `pvW`, `pvHopReady` | ISR | ISR; task reads `pvHopReady` | `uint32` aligned = atomic |
-| `pvHopDone` | task | task | task-only |
-| `pvSteady` | task (after backlog empties) | ISR (gates `pv_osc_tick`) | `uint8` atomic; one-way 0→1 |
-| `pvTrk[].active` | task (birth 0→1 after `__DMB()`; death 1→0) | ISR (`pv_osc_tick`) | `uint8` atomic; birth writes `oPh*`/`oAm*` into an *inactive* slot the ISR skips, then `__DMB()`, then `active`; ISR `__DMB()`s before reading the flags |
-| `pvTrk[].oFr*`, `.oTg*` | task (once per hop) | ISR (per sample) | aligned `float` = atomic write, never torn; a one-sample stale/fresh blend at the hop boundary is inaudible |
-| `pvTrk[].oPh*`, `.oAm*` | ISR (per sample) | ISR; task (phase catch-up on list re-entry, into an active slot) | aligned `float` = atomic; the task only touches `oPh*` of a track it is *adding back* to `pvOscList` this hop, one write, immediately before publishing `pvOscN` |
-| `pvOscList[]`, `pvOscN` | task (once per hop) | ISR (`pv_osc_tick`) | `memcpy` list, `__DMB()`, then `pvOscN` (release); ISR reads `pvOscN`, `__DMB()` (acquire), then the list. Stale list for ≤1 sample at the boundary is inaudible. |
-| `pvOscMember[]`, `pvTrkHop[]` | task | task | task-only (hysteresis + catch-up bookkeeping) |
-| `pvWoken` | ISR | ISR (`pv_woken_take`) | taken + cleared each block |
+| `pvW`, `pvHopReady` | ISR | ISR; task | `uint32` aligned = atomic (the task reads `pvW` once at a birth for the phase) |
+| `pvHopDone`, long-window state, peak list | task | task | task-only |
+| `pvSteady` | task | ISR | `uint8`, one-way 0→1 |
+| `pvTrk[].active` | task | ISR | birth writes `oPh*`/`oAm*` into an inactive slot, `__DMB()`, then `active` |
+| `pvTrk[].oFr*`, `.oTg*` | task (per hop) | ISR | aligned `float` = atomic; a one-sample blend at the hop boundary is inaudible |
+| `pvTrk[].oPh*`, `.oAm*` | ISR | ISR; task (birth, list re-entry) | the task only writes them for a track it is adding, before publishing |
+| `pvOscList[]`, `pvOscN` | task | ISR | `memcpy`, `__DMB()`, then `pvOscN`; ISR reads `pvOscN`, `__DMB()`, then the list |
+| `pvDiag` | task and ISR (different fields; clipper / I/O fields reset by the task) | debugger | benign: statistics only |
+| `pvWoken` | ISR | ISR | taken + cleared each block |
 
-**Backlog cap.** The ISR plays parameters from `pvHopDone`, so if the task falls
-behind, the perceived latency = `(pvHopReady − pvHopDone)·PV_HOP` and it *grows
-monotonically* — a CPU spike that costs one hop is never repaid, it just adds
-permanent lag (each note's transient spectrum spikes `pvPkN` → a hop overruns →
-+1). So the drain loop skips: when `pvHopReady − pvHopDone > PV_MAX_BACKLOG` (3),
-`pvHopDone` jumps to `pvHopReady − 1` and the next `pv_process_hop` runs in
-**resync** mode — FFT + magnitude/phase only, reseed `pvPrevPhase`, return
-(the skipped hops make the inter-hop phase delta meaningless; one hop of held
-oscillator params, inaudible). Latency stays bounded at ~`PV_MAX_BACKLOG` hops
-**whether or not each hop fits its cycle budget** — which is what lets `PV_HOP`
-be set below the budget on purpose (currently 128): the analysis then runs at
-the CPU's sustainable rate, `pvOverrunCnt` climbs steadily (fine), and only a
-`pvMaxLag` that drifts *above* `PV_MAX_BACKLOG` or audible tracking lag on fast
-passages is a problem. **1 skip at startup is normal** (draining the DMA warm-up
-burst). The oscillator bank itself never underruns — no input dependency, only
-stale params.
+**Backlog cap.** If the task falls more than `PV_MAX_BACKLOG` hops behind,
+`pvHopDone` jumps to `pvHopReady − 1` and the next hop is a **resync** (FFT and
+|X|², keep the spectrum for the next phase advance, stop attack compensation,
+return). Latency stays bounded, but with the analysis now fitting its budget this
+should not happen in normal play (`skips` 1 at startup).
 
-### 7.8 Memory placement (why DTCM)
-
-An FFT is memory-bound. History: at a 1024-point FFT a hop was ~2.44 M cycles vs
-budget with only the I-cache on (~3.7 M without either cache); DTCM buffers cut it
-to ~1.5 M. The D-cache (§1.2) then let `PV_ANA` grow to 4096.
-
-**Placement** (`PV_DTCM` → `.dtcm_bss` in `DTCMRAM`; `PV_BINBUF` → plain D-cached
-AXI). Split by access pattern:
+### 7.8 Memory placement and CPU
 
 | buffers | where | why |
 |---|---|---|
-| `pvFftA` instance, `pvFrame`/`pvSpec` (`PV_ANA`), `pvMag`/`pvPhase`/`pvPrevPhase`/`pvFreq` (`PV_ANA_BINS`), `pvSin` LUT, `pvEqDn`/`pvEqUp` | **DTCM** (~90 KB) | strided FFT butterflies + the analysis per-bin arrays the peak/track code hits randomly + the LUTs the ISR/task read — DTCM has no miss/eviction cost |
-| `anaWin`, `pvBinPeak`, `pvTrk`/`pvPk*`, `pvOscList`, `pvOscMember`/`pvTrkHop`, task stack | D-cached AXI (`PV_BINBUF`) | sequential sweeps / ISR-touched track state — the D-cache streams these |
+| `pvFftA`, `pvFrame`/`pvSpec`/`pvPrevSpec` (`PV_ANA`), `pvMag2`, `pvSin`, `pvEqDn/Up`, `pvHrBuf/Spec`, `pvDiag` | **DTCM** (~70 KB of 128) | strided FFT accesses, random per-bin access, LUTs, debugger-visible diagnostics |
+| `anaWin`, `pvBinFloor`, `pvTrk`, peak list, shortlist, long-window rings/lists, task stack | D-cached AXI | swept sequentially |
 | `pvInRing` (16384) | D-cached AXI | large ring |
 
-`.dtcm_bss` is `NOLOAD`, so `pv_init()` `memset`s every DTCM buffer before use.
+`.dtcm_bss` is `NOLOAD`; `pv_init()` clears everything.
 
-Per-hop **task** budget = `PV_HOP·480e6/SAMPLERATE` (≈ 1.3 M cycles at
-`PV_HOP 128`) — one 4096 forward FFT + the per-bin analysis sweeps + tracking +
-the shortlist build. At a small `PV_HOP` a full hop **does not fit** this budget;
-that is deliberate — the backlog cap (§7.7) skips the overflow, so the analysis
-runs at the CPU's sustainable rate and `pvHopCyc` (last *full* hop) shows the
-real cost while `pvOverrunCnt` counts the skips. The **ISR** additionally runs
-the oscillator bank (§7.5b, ≤ `2·PV_OSC_MAX` sines/sample); watch that the I2S
-callback still finishes well inside the ~42 µs callback period.
+**Build.** `pitchShiftPV.c` is compiled at **`-O2`** (per-file setting in the
+IDE, stored in `.cproject`); the rest of the Debug build stays at `-Og`. A
+`#pragma GCC optimize("O2")` does **not** work for this: under `-Og` GCC uses a
+reduced pass pipeline that a per-function optimize level cannot switch (the
+output was byte-identical to `-Og`). Measured with `-O2`: `hopCycMax` ~0.8 M
+before and < 1.2 M with the long-window split, `isrMax` < 10 000.
+
+### 7.9 Measurement method
+
+Changes to the engine were judged on recordings, not by ear alone: the dry input
+and one octave voice (wet only) recorded in parallel at 44.1 kHz / 24 bit (files
+not in the repo), analysed offline with numpy scripts — partial pitch error
+against the dry partial ~40 ms earlier (the voice's delay), line purity and level
+of each chord partial (32k-point FFT over held chords), time to 25/50/80 % of the
+level after onsets from silence, note-change trajectories, idle spectra — and an
+offline replay (a numpy port of the analysis and tracking, fed with the recorded
+dry signal) to try a change on the same material before building it. One change
+per recording; `pvDiag` read alongside.
 
 ---
 
@@ -700,12 +728,23 @@ inaudible — and the ramp smooths it anyway.
 | input clamp `leftIn ∈ [−1,1]` | `processData` | out-of-range codec samples |
 | input high-pass (`INPUT_HP_HZ`, 30 Hz, 2nd-order) | `processData`, before engine + dry | DC / subsonic rumble / hum below the lowest note — keeps the pitch tracker from locking onto it. Drop-tuning-neutral; raise toward 45–55 Hz for more mains-hum rejection. |
 | `downOut,upOut ∈ (−4,4)` else `0` | `processData` | a single `NaN`/`Inf` from a voice poisoning the mix via `NaN·0` (a zeroed gain does **not** save you) |
+| output limiter (`OUT_LIMITER`: threshold 0.95, instant attack, 100 ms release) | `processData`, before the clamp | the mix exceeding full scale → a short gain dip instead of hard clipping at the DAC |
 | output clamp `leftOut ∈ [−1,1]` | `processData` | mix overflow before the `int16` cast |
-| PV: `pv_softclip` per voice | `pv_read_down/up` | the driven-hot down octave (phase-0 births spike) reaching the mix over ±1 |
+| PV: `pv_softclip` per voice | `pv_render` | a voice reaching the mix over ±1 |
 | `bestS < 1e-9 → return 0` | search | correlation on silence |
 | `den < −1e-9` before parabola divide | search | divide-by-zero in the peak refine |
 
-Mix (`processData`, before the output clamp):
+**Gain staging (measured, hard strums).** With every pot at half the input peak
+after the high-pass reached 1.08 (`pvDiag.inPeak`): the ADC itself clips
+(`adcClips` > 0) — an analog front-end level issue; aim for ~0.5 (−6 dBFS) on
+the hardest strums. With `PV_OUT_GAIN 2.0` the soft clippers were driven to ~2.0
+on every attack (held chords: 0.3) and the mix reached 1.4–1.5 = hard clipping at
+the DAC. Now `PV_OUT_GAIN 1.0` (clipper input ~1.0 on the same strums) and the
+output limiter; with the input still clipping the limiter dips to ~0.6 (−4 dB)
+on hard strums. Once the input level is right the mix should peak ~0.8 and the
+limiter rarely act.
+
+Mix (`processData`, before the limiter and the clamp):
 `leftOut = leftIn·2·dryS + (downOut·downS + upOut·upS)·PITCH_MIX_MAKEUP`.
 The dry term carries a fixed `×2` so a full dry pot is unity at the output; the
 `PITCH_MIX_MAKEUP` makeup is **wet-only** — `2.0f` for `PITCH_ENGINE_GRANULAR`
@@ -736,10 +775,10 @@ Only one engine's buffers are linked (the other side is `#if`'d out).
 
 | Buffer | Where | size |
 |---|---|---|
-| `pvFrame`,`pvSpec` (`float[PV_ANA]`), `pvMag`/`pvPhase`/`pvPrevPhase`/`pvFreq` (`float[PV_ANA_BINS]`), `pvSin[PV_SIN_N+1]`, `pvEqDn`/`pvEqUp[32]`, `pvFftA` | **DTCM** | ≈ 90 KB of 128 (shares `DTCMRAM` with the main stack — check `.map`) |
-| `anaWin[PV_ANA]`, `pvBinPeak`, `pvTrk[64]` (~5 KB), `pvPk*`, `pvOscList`/`pvOscMember`/`pvTrkHop`, `pvTaskStack[1536]` | D-cached AXI `RAM_D1` | ≈ 30 KB |
+| `pvFrame`/`pvSpec`/`pvPrevSpec` (`float[PV_ANA]`), `pvMag2`, `pvSin`, `pvEqDn`/`pvEqUp`, `pvFftA`, `pvHrBuf`/`pvHrSpec`, `pvDiag` | **DTCM** | ≈ 70 KB of 128 |
+| `anaWin`, `pvBinFloor`, `pvTrk[64]`, peak list, shortlist, long-window rings / lists, `pvTaskStack[1536]` | D-cached AXI `RAM_D1` | ≈ 50 KB |
 | `pvInRing[16384]` | D-cached AXI `RAM_D1` | 64 KB |
-| `pvFftA` twiddles (CMSIS: 4096 rfft + 2048 cfft) | flash `.rodata` | ~40 KB |
+| CMSIS twiddles (4096 rfft + 2048 cfft, 512 rfft + 256 cfft) | flash `.rodata` | ~45 KB; whole image ~101 KB of 128 |
 | `adcData`+`dacData`+`potData` | `.dma_buffer` (non-cacheable, `RAM_D1`) | 256 B |
 
 **CPU — `PITCH_ENGINE_GRANULAR`** (very rough; the granular engine predates the
@@ -753,22 +792,16 @@ caches being enabled — it's fine either way):
   2 heads per grain per voice, all inside `wsolaTask` — a few % amortised, and
   crucially **not** in the ISR.
 
-**CPU — `PITCH_ENGINE_PV`** (measured with `DWT->CYCCNT`; watch `pvHopCyc`):
+**CPU — `PITCH_ENGINE_PV`** (measured with `DWT->CYCCNT`, `pvDiag`; engine file at `-O2`):
 
-* **ISR, per sample** — the oscillator bank: at most `PV_OSC_MAX` (32) tracks ×
-  ~25 cycles (one-pole ramp + phase incr + LUT sin + soft clip), ×2 voices —
-  **hard-capped** regardless of how many partials are live, unlike the earlier
-  per-`pvTrkActive` cost. Roughly **~12–15 %** of the I2S callback budget at the
-  cap. `pv_sin_lut` / `pv_softclip` must inline (`always_inline`) or the loop
-  turns into a call per oscillator and overruns.
-* **Task, per hop**: 1 forward 4096 FFT + per-bin analysis over 2049 bins
-  (`sqrtf`, `pv_atan2f`, inst-freq, peak flags) + peak list + track matching +
-  per-track EQ LUT + shortlist build. No inverse FFT. This is a fixed cost per
-  full hop (`pvHopCyc`); `PV_HOP` sets how often it's *attempted*, and the
-  backlog cap (§7.7) skips the ones that don't fit — so a small `PV_HOP` doesn't
-  need to fit the budget, it just makes `pvOverrunCnt` climb.
-* Load-bearing: **both caches on**, the FFT scratch + analysis per-bin arrays +
-  sine/EQ LUTs in **DTCM**, `pv_atan2f` (Rajan poly, not `libm`).
+* **ISR**: the oscillator bank, ≤ `PV_OSC_MAX` tracks × 2 voices, rendered per
+  block (§7.5b) — `isrMax` < 10 000 of the ~20 000-cycle callback budget.
+* **Task, per hop**: 4096 FFT + |X|² + noise level + peaks (sqrt / atan2 per peak
+  only) + long-window feed (and a 512-point refresh every 16 hops) + matching +
+  targets + shortlist — `hopCycMax` < 1.2 M wall-clock cycles (budget ~1.28 M),
+  `lagMax` 1, no skips.
+* Load-bearing: both caches on, the FFT scratch / per-bin arrays / LUTs in DTCM,
+  `-O2` for `pitchShiftPV.c` (§7.8).
 
 **Timing headroom.** The ISR must finish its 2 samples well inside the ~42 µs
 callback period; the `wsolaTask` search for a head must finish before that head wraps
@@ -776,13 +809,10 @@ callback period; the `wsolaTask` search for a head must finish before that head 
 `WSOLA_TASK_LEAD = 0.22`). If a search is late, the grain simply reuses the
 previous offset for one cycle — graceful, and inaudible on sustained material.
 
-For `PITCH_ENGINE_PV`: a late analysis hop just means staler oscillator params,
-never a dropout, and the backlog cap (§7.7) bounds how stale — so `PV_HOP` is a
-free latency/freshness knob, `pvMaxLag` should stay at ~`PV_MAX_BACKLOG` and
-`pvOverrunCnt` climbing is expected at small `PV_HOP`. The **ISR** also runs the
-oscillator bank (§7.5b) — its per-sample budget must cover up to `2·PV_OSC_MAX`
-sine evaluations on top of the existing per-sample work; `PV_OSC_MAX` is what
-keeps that bounded.
+For `PITCH_ENGINE_PV`: a late analysis hop means staler oscillator parameters,
+never a dropout; the backlog cap (§7.7) bounds how stale. Keep `lagMax` at 1
+(every hop analysed in time) — skipping hops costs both latency and tracking
+smoothness. The ISR's load is bounded by `PV_OSC_MAX`.
 
 ---
 
@@ -822,19 +852,20 @@ PV engine (`PITCH_ENGINE_PV`) — oscillator-bank synthesis:
 
 | Symptom | Likely cause | Lever |
 |---|---|---|
-| octaves sound clean but "synthetic" / no pick attack, no breath | expected — the path is pure additive sines (the broadband STFT residual was removed for its latency) | inherent to the model |
-| octave "blooms in" over the first ~2–3 hops of a note | the analysis window fills before partials cross the peak threshold | smaller `PV_ANA` or `PV_HOP`; `PV_AMP_K` up |
-| **down** octave jumps an octave high during the attack, then snaps back | the harmonics cross the peak floor before `f0` does, so the down voice halves only `2f0, 3f0…` → lowest partial `f0` | frequency-weighted floor (`PV_FLOOR_TILT`, §7.4) — lower `PV_FLOOR_LO_MULT` / raise `PV_FLOOR_LO_HZ` to catch `f0` sooner; a young track dying and being reborn also flickers it → `PV_TRK_YOUNG_HOPS` / `_TOL` up |
-| gurgly / unstable on distorted or percussive guitar | inharmonic / noisy input → few stable tracks, thrashing births/deaths | raise `PV_TRK_MISS`/`PV_TRK_KILL` / `PV_TRK_YOUNG_HOPS`; this material is genuinely hard for a sine model |
-| buzz on the octaves at a fixed rate | shortlist churn — a track flickering in/out of `pvOscList`, phase frozen while out | hysteresis + phase catch-up already handle this; if `pvOscDrop` climbs, raise `PV_OSC_MAX` or the hysteresis factor |
-| dropouts / tremolo across the whole output incl. dry, or audio loops the last buffer | ISR overrun — the oscillator bank pushed `processData` past its slot (at `-O0` if the hot helpers didn't inline) | lower `PV_OSC_MAX`; confirm `-Og`; check `pvOscN` and the callback timing |
-| latency creeps up with every note played (never recovers) | task falling behind unbounded → ISR plays ever-staler params. The `PV_MAX_BACKLOG` cap prevents this — if it still creeps, the cap isn't firing (check `pvOverrunCnt` moves) or something else writes `pvHopDone` | confirm `pvOverrunCnt` increments; `pvMaxLag` should sit at ~`PV_MAX_BACKLOG` |
-| `pvOverrunCnt` climbs steadily during play | `PV_HOP` is below the per-hop compute budget — the analysis runs at the CPU's rate and skips the rest. **Not a fault** as long as `pvMaxLag ≈ PV_MAX_BACKLOG` and audio is clean; raise `PV_HOP` if the reduced analysis rate audibly hurts tracking | leave it, or `PV_HOP` up / `PV_ANA 2048`; confirm `-Og` |
-| tracking sluggish on fast runs / trills | analysis rate limited by the backlog cap (each real hop is skipped-ahead) | raise `PV_HOP` so more hops fit; or cut `pvHopCyc` (`PV_ANA 2048`, confirm `-Og`) |
-| zipper noise / clicks on notes | `PV_AMP_K` too large (ramp too abrupt) | lower `PV_AMP_K` toward 0.02 |
-| up octave aliases / whistles on high notes | partial shifted past Nyquist | `PV_OSC_NYQ` guard should mute it (< π); check it's < 3.1 |
-| clipping | `PV_GAIN_DOWN`/`PV_GAIN_UP` drive into the soft clipper too hard | trim by ear |
-| flash `.rodata` overflow | a second FFT twiddle set got linked (e.g. generic `arm_rfft_fast_init_f32`, or a second instance) | length-specific inits only; keep to the one 4096 instance |
+| octaves sound clean but "synthetic" / no pick attack | pure additive sines | inherent to the model |
+| octave arrives late / soft attack, worse on low notes | window fill (§7.5) | `PV_ATTACK_COMP`; structurally a shorter window for mid/high partials (§13) |
+| **down** octave an octave high during the attack | harmonics cross the floor before `f0` | `PV_FLOOR_TILT` (§7.4); still visible on hardware (§13) |
+| warble / beating on a chord with two notes < ~35 Hz apart | unresolved pair in the 4096 window | `PV_HIRES_SPLIT` (§7.5d) |
+| voice stays on the previous note, then glides, on close-note changes | long window still holds the old note | transition gate `PV_HR_MOVE_*` (§7.5d) |
+| undertones at chord changes / ghost octave after stopping | long-window split without the young / stop gates | `PV_HR_YOUNG_RATIO`, `PV_STOP_*` (§7.5d) |
+| faint partials / flicker in silence, `births` climbing at rest | noise peaks at the floor | `PV_NOISE_REL`, `PV_ABS_FLOOR_AMP`, `PV_BIRTH_HYST` (§7.4) |
+| buzz on the octaves at a fixed rate | shortlist churn | `oscDrop` climbing → `PV_OSC_MAX` (ISR budget) / hysteresis |
+| dropouts across the whole output incl. dry | ISR overrun | `isrMax`; lower `PV_OSC_MAX`; check the file is at `-O2` |
+| `lagMax` > 1, `skips` climbing | hop over its budget | check `-O2` for the engine file, `hopCycMax`, `cycFft/cycPeaks/cycTrk` |
+| crunchy attacks on hard strums | soft clippers driven past ~1 / input clipping | `clipIn*`, `inPeak`, `adcClips`; gain staging (§9) |
+| constant faint tone at 375 Hz (and 750 Hz in the up voice) in silence | CPU load at the hop rate coupling into the analog side; the tracker plays the input copy an octave up | hardware (supply / ground around the codec); not a firmware fault |
+| up octave aliases on high notes | partial shifted past Nyquist | `PV_OSC_NYQ` (< π) |
+| flash `.rodata` overflow | a generic `arm_rfft_fast_init_f32` linked every table | length-specific inits only (4096 and 512) |
 
 ---
 
@@ -847,18 +878,20 @@ PV engine (`PITCH_ENGINE_PV`) — oscillator-bank synthesis:
   be more exact but needs the envelope estimate back in the task.
 * **Ratios fixed at 0.5 / 2.0.** The oscillator bank handles any ratio for free
   (`oFr* = freq·ratio`); the octave assumption is only in the `main.h` `#define`s.
-* **PV onset / transient.** A new note takes ~2–3 hops to fill the analysis
-  window before its partials cross the peak threshold, then ramps in over
-  `PV_AMP_K` — the attack softens, and there is no genuine pick noise (the
-  broadband STFT residual that used to supply it was removed for its ~40 ms lag).
-  An energy-envelope **onset detector** (drop the threshold + skip the amp ramp
-  for the first hops of a note) was built and reverted — the `PV_HOP 128` +
-  backlog-cap combination made the attack fast enough on its own. The deeper fix
-  is a **recent-weighted / asymmetric analysis window** (weight toward the newest
-  samples), which cuts the fill time at its source — costs peak separation on
-  dense low material, needs the `PV_EXP_ADV` phase reference recomputed for the
-  shifted window centroid; worth a `PV_WIN` A/B switch. A short-window transient
-  path could reinstate time-aligned pick noise.
+* **PV onset / latency.** The window fill sets the attack: ~26 ms over the dry
+  to half level with attack compensation (~40–48 ms without). Tried and
+  rejected: a transient "click" layer (a separate, bright first event before the
+  tonal body — heard as a second note); a rectifier octave bridging the first
+  ~40 ms (only for low notes, phase mismatch at the hand-over). The promising
+  lever is **multi-resolution analysis** — a 1024/2048 window for partials above
+  ~400 Hz (2–4× faster there); low notes are bound by the time it takes to
+  resolve harmonics f0 apart. To be prototyped in the replay first.
+* **PV down voice.** Its sub-octave (`f0/2`) arrives ~20–40 ms after the `f0`
+  component (missing at 30 ms in most notes from silence) and sits 8–12 dB below
+  it once settled, so the octave-down character is weak (guitar fundamentals are
+  weak; the down EQ cuts below ~90 Hz). Open.
+* **Audio path 16 bit.** I2S runs 16-bit; the CS4270 can do 24. Matters for quiet
+  material and the dry path.
 * **PV on noisy/distorted input.** The sine model is weak where the signal isn't
   a sum of stable partials.
 * **One footswitch layer.** The 3 presets are `{Red, Blue, Green}` via 2
@@ -871,7 +904,7 @@ PV engine (`PITCH_ENGINE_PV`) — oscillator-bank synthesis:
 | File | Contents |
 |---|---|
 | `Core/Src/main.c` — `USER CODE` regions | dispatch + shared bits: `audioEngineInit`, `processData`, `StartDefaultTask`; granular engine (`#if PITCH_ENGINE_GRANULAR`): `grainReadAt`, `grainCorr[Up]`, `grainWsolaSearch[Up]`, `wsolaArm`, `grainVoice[Up]`, `wsTake`, `StartWsolaTask` |
-| `Core/Src/pitchShiftPV.c` / `Core/Inc/pitchShiftPV.h` | pitch engine (`#if PITCH_ENGINE_PV`): FFT analysis + peak tracking + per-partial EQ + shortlist (`pv_process_hop`, task) → oscillator bank + soft clipper (`pv_osc_tick` in `pv_read_down/up`, ISR). API `pv_init`/`pv_start_task`/`pv_write`/`pv_read_down/up`/`pv_woken_take` |
+| `Core/Src/pitchShiftPV.c` / `Core/Inc/pitchShiftPV.h` | pitch engine (`#if PITCH_ENGINE_PV`): FFT analysis + long-window split + peak tracking + EQ + shortlist (`pv_process_hop`, task) → oscillator bank + soft clipper (`pv_render`, ISR), `pvDiag`. API `pv_init`/`pv_start_task`/`pv_write`/`pv_render`/`pv_woken_take`/`pv_io_peaks`/`pv_isr_cycles` |
 | `Core/Inc/main.h` — `USER CODE BEGIN Private defines` | `PITCH_ENGINE` selector, `PITCH_RATIO_DOWN/UP`, `PITCH_MIX_MAKEUP` |
 | `Core/Src/codecSetup.c` / `.h` | CS4270 reset + register config over I2C4 (slave mode, HPF off, right channel muted) |
 | `Core/Src/freertos.c` | CubeMX RTOS scaffold, unused by the app |

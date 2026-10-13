@@ -72,6 +72,12 @@
  * level. 0 = bypass. */
 #define INPUT_HP_HZ        30.0f
 
+/* Output limiter on the final mix before the int16 clamp (instant attack,
+ * exponential release); docs/ARCHITECTURE.md section 9. 0 = clamp only. */
+#define OUT_LIMITER        1
+#define OUT_LIM_THRESH     0.95f          /* full-scale fraction where limiting starts */
+#define OUT_LIM_REL_MS     100.0f         /* release time constant */
+
 /* PITCH_RATIO_DOWN / PITCH_RATIO_UP + PITCH_ENGINE live in main.h (both engines
  * share them). */
 
@@ -197,6 +203,9 @@ static BaseType_t wsWoken;
 /* Input high-pass (both engines): one RBJ high-pass biquad @ INPUT_HP_HZ,
  * Q = 1/sqrt(2), DF2T. Coefficients built in audioEngineInit. */
 static float inpHpB0, inpHpB1, inpHpB2, inpHpA1, inpHpA2, inpHpS1, inpHpS2;
+#if OUT_LIMITER
+static float outLimRel;                             /* output limiter release coefficient per sample (audioEngineInit) */
+#endif
 
 #if PITCH_ENGINE == PITCH_ENGINE_GRANULAR
 /* ================= granular engine - state ================= */
@@ -307,6 +316,9 @@ void audioEngineInit(void) {
 		inpHpB0 = 1.0f; inpHpB1 = inpHpB2 = inpHpA1 = inpHpA2 = 0.0f;
 	}
 	inpHpS1 = inpHpS2 = 0.0f;
+#if OUT_LIMITER
+	outLimRel = 1.0f - expf(-1.0f / (OUT_LIM_REL_MS * 0.001f * (float) SAMPLERATE));
+#endif
 
 #if PITCH_ENGINE == PITCH_ENGINE_PV
 	pv_init((float) SAMPLERATE);
@@ -599,8 +611,26 @@ void StartWsolaTask(void *argument) {
  * The octave voices come either from the granular / WSOLA engine (in this file)
  * or from the phase vocoder (pitchShiftPV.c) - selected by PITCH_ENGINE.
  * ============================================================================ */
+/* One input sample: int16 -> float, clamp, input high-pass (removes DC /
+ * subsonic, BEFORE engine + dry). DF2T. */
+static uint32_t adcClipCnt;                         /* this block's input samples at ADC full scale */
+static inline float inputSample(int16_t raw) {
+	if (raw >= 32767 || raw <= -32767) adcClipCnt++;
+	float leftIn = INT16_TO_FLOAT * raw;
+	if (leftIn > 1.0f)       leftIn = 1.0f;
+	else if (leftIn < -1.0f) leftIn = -1.0f;
+	float xh = leftIn + 1.0e-18f;                       /* denormal guard */
+	float yh = inpHpB0 * xh + inpHpS1;
+	inpHpS1  = inpHpB1 * xh - inpHpA1 * yh + inpHpS2;
+	inpHpS2  = inpHpB2 * xh - inpHpA2 * yh;
+	return yh;
+}
+
 void processData(void) {
 	if (!dataReadyFlag) return;
+#if PITCH_ENGINE == PITCH_ENGINE_PV
+	const uint32_t isrC0 = DWT->CYCCNT;   /* callback cost probe (pvDiag.isrLast / isrMax) */
+#endif
 
 	/* Pick the preset once per block (SW_1 -> Blue, SW_2 -> Green, else Red).
 	 * dryT/downT/upT = target; the actual mix levels dryS/downS/upS ramp toward
@@ -622,25 +652,33 @@ void processData(void) {
 #endif
 	wsWoken = pdFALSE;
 
-	for (uint16_t n = 0; n < (BUFFER_SIZE / 2) - 1; n += 2) {
-		float leftIn = INT16_TO_FLOAT * inBufPtr[n];
-		if (leftIn > 1.0f)       leftIn = 1.0f;
-		else if (leftIn < -1.0f) leftIn = -1.0f;
-
-		/* Input high-pass (removes DC / subsonic, BEFORE engine + dry). DF2T. */
-		{
-			float xh = leftIn + 1.0e-18f;                       /* denormal guard */
-			float yh = inpHpB0 * xh + inpHpS1;
-			inpHpS1  = inpHpB1 * xh - inpHpA1 * yh + inpHpS2;
-			inpHpS2  = inpHpB2 * xh - inpHpA2 * yh;
-			leftIn   = yh;
-		}
-
 #if PITCH_ENGINE == PITCH_ENGINE_PV
-		pv_write(leftIn);
-		float downOut = pv_read_down();
-		float upOut   = pv_read_up();
+	/* Feed the whole input block first, then render both voices for the block in
+	 * one pass (each oscillator's state is touched once per callback, not once
+	 * per sample). Same result: the oscillators don't depend on this block's
+	 * input. */
+	enum { NS = BUFFER_SIZE / 4 };                      /* left samples per callback */
+	float pvIn[NS], pvDn[NS], pvUp[NS];
+	for (int j = 0; j < NS; j++) {
+		pvIn[j] = inputSample(inBufPtr[2 * j]);
+		pv_write(pvIn[j]);
+	}
+	pv_render(pvDn, pvUp, NS);
+	float inPk = 0.0f, outPk = 0.0f;                    /* level meters (pvDiag.inPeak / outPeak) */
+#endif
+#if OUT_LIMITER
+	static float limG = 1.0f;                           /* current limiter gain */
+	float limMin = 1.0f;
+#endif
+
+	for (uint16_t n = 0; n < (BUFFER_SIZE / 2) - 1; n += 2) {
+#if PITCH_ENGINE == PITCH_ENGINE_PV
+		float leftIn  = pvIn[n / 2];
+		float downOut = pvDn[n / 2];
+		float upOut   = pvUp[n / 2];
 #else
+		float leftIn = inputSample(inBufPtr[n]);
+
 		grainBuf[grainWrite] = leftIn;
 		float downOut = grainVoice(grainBuf, &gvsDown, rateDown, GRAIN_SIZE_DOWN);
 
@@ -680,6 +718,19 @@ void processData(void) {
 		 * applies to the wet voices ONLY. */
 		float leftOut = leftIn * 2.0f * dryS
 		              + (downOut * downS + upOut * upS) * PITCH_MIX_MAKEUP;
+#if PITCH_ENGINE == PITCH_ENGINE_PV
+		if (fabsf(leftIn)  > inPk)  inPk  = fabsf(leftIn);
+		if (fabsf(leftOut) > outPk) outPk = fabsf(leftOut);
+#endif
+#if OUT_LIMITER
+		{
+			float a = fabsf(leftOut);
+			limG += (1.0f - limG) * outLimRel;              /* release toward unity */
+			if (a * limG > OUT_LIM_THRESH) limG = OUT_LIM_THRESH / a;   /* instant attack */
+			if (limG < limMin) limMin = limG;
+			leftOut *= limG;
+		}
+#endif
 		if (leftOut > 1.0f)       leftOut = 1.0f;
 		else if (leftOut < -1.0f) leftOut = -1.0f;
 		outBufPtr[n]     = (int16_t) (FLOAT_TO_INT16 * leftOut);
@@ -688,6 +739,13 @@ void processData(void) {
 
 #if PITCH_ENGINE == PITCH_ENGINE_PV
 	wsWoken = pv_woken_take();
+#if OUT_LIMITER
+	pv_io_peaks(inPk, outPk, adcClipCnt, limMin);
+#else
+	pv_io_peaks(inPk, outPk, adcClipCnt, 1.0f);
+#endif
+	adcClipCnt = 0;
+	pv_isr_cycles(DWT->CYCCNT - isrC0);
 #endif
 	portYIELD_FROM_ISR(wsWoken);
 }
