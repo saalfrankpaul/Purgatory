@@ -190,6 +190,7 @@ top of `main.c` (granular) or `pitchShiftPV.c` (PV).
 |---|---|
 | `INPUT_HP_HZ` | input high-pass cutoff (2nd-order Butterworth, **30 Hz**) — DC / subsonic / hum-below-the-lowest-note removed before the engine and the dry. 30 Hz is drop-tuning-neutral; toward 45–55 Hz rejects more mains hum but eats drop-B/C fundamental level. `0` = bypass. |
 | `OUT_LIMITER` / `OUT_LIM_THRESH` / `OUT_LIM_REL_MS` | output limiter before the DAC clamp (on / 0.95 / 100 ms): a short gain dip instead of hard clipping. Gain staging: [`docs/ARCHITECTURE.md` §9](docs/ARCHITECTURE.md#9-numerical-robustness). |
+| `AUDIO_PASSTHROUGH` | `1` = codec input copied bit-exactly to the output, all processing skipped (engine task idle) — for checking the analog path / codec alone. |
 
 **Pitch engine** (`pitchShiftPV.c`): the full parameter table is in
 [`docs/ARCHITECTURE.md` §7.3](docs/ARCHITECTURE.md#73-parameters). The ones most

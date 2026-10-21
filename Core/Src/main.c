@@ -64,6 +64,11 @@
 #define BUFFER_SIZE        8             /* I2S DMA block (samples). Small -> low I/O latency. */
 #define SAMPLERATE         47991          /* actual I2S rate (for the filter coefficients) */
 
+/* 1 = codec input copied straight to the output (both channels, bit-exact): no
+ * high-pass, no pitch engine (its task is never woken), no mix, no limiter.
+ * For checking the analog path / codec on their own. */
+#define AUDIO_PASSTHROUGH  1
+
 /* Input high-pass (2nd-order Butterworth) on leftIn - before the pitch engine
  * AND the dry. Removes DC / subsonic rumble / handling thump before the tracker
  * can lock onto it. 30 Hz is drop-tuning-neutral (2nd order @ 30 Hz is ~-0.7 dB
@@ -627,6 +632,10 @@ static inline float inputSample(int16_t raw) {
 }
 
 void processData(void) {
+#if AUDIO_PASSTHROUGH
+	for (uint16_t n = 0; n < BUFFER_SIZE / 2; n++) outBufPtr[n] = inBufPtr[n];
+	return;
+#endif
 	if (!dataReadyFlag) return;
 #if PITCH_ENGINE == PITCH_ENGINE_PV
 	const uint32_t isrC0 = DWT->CYCCNT;   /* callback cost probe (pvDiag.isrLast / isrMax) */
