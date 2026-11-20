@@ -42,9 +42,12 @@
 /* ---- parameters (vocoder ones in decimated samples, fs/4 ~ 12 kHz) ---- */
 #define STFT_DEC      4                    /* decimation factor */
 #define STFT_N        2048                 /* analysis length: 171 ms, 5.9 Hz bins (B3/C4 12.6 Hz apart resolved) */
-#define STFT_M        128                  /* short window part: synthesis support 2M = 21 ms */
-#define STFT_HOP      64                   /* frame period 5.3 ms (<= M; power of two) */
-#define STFT_SLACK    24                   /* output delay beyond 2M: time the task has to finish a frame (2 ms) */
+#define STFT_M        192                  /* short window part: synthesis support 2M = 32 ms. 128 -> 192 removed the
+                                            * "fighting" high notes in chords (A / G of DI_CHORDS); costs ~+10.7 ms
+                                            * latency (up voice to 50 %: ~37 ms vs ~27 ms Pitch Fork, F_UP reamp) */
+#define STFT_HOP      32                   /* frame period 2.7 ms (<= M; power of two). 16 overloads the CPU together
+                                            * with the PV down voice (pvDiag.lagMax > 1, skips) */
+#define STFT_SLACK    24                   /* output delay beyond 2M: time the task has to finish a frame (2 ms; 64 was blind-tested: no better) */
 #define STFT_DELAY    (2 * STFT_M + STFT_SLACK)
 #define STFT_RING     4096                 /* input ring, power of two, >= STFT_N + slack */
 #define STFT_ORING    1024                 /* output (overlap-add) ring, power of two, > STFT_DELAY + STFT_HOP */
@@ -65,11 +68,14 @@
  * applied to the output bins. Order 0 = off. */
 #define UP_HP_HZ      100.0f
 #define UP_HP_ORDER   2
-#define UP_LP_HZ      5000.0f
+#define UP_LP_HZ      5500.0f
 #define UP_LP_ORDER   2
 
 #if (STFT_HOP > STFT_M) || (STFT_ORING <= STFT_DELAY + STFT_HOP) || (INT_TAPS % STFT_DEC)
 #error "STFT: hop / output ring / interpolator taps"
+#endif
+#if ((2 * STFT_M) % STFT_HOP) || (STFT_HOP & (STFT_HOP - 1))
+#error "STFT: 2*STFT_M must be a multiple of STFT_HOP (else the synthesis windows don't sum flat -> ripple at the frame rate), STFT_HOP a power of two"
 #endif
 
 /* ---- state ---- */
@@ -96,7 +102,18 @@ static int   decPos = 0, decPh = 0;
 static float intH[INT_TAPS], intHist[2 * INT_PH];
 static int   intPos = 0, intPh = 0;
 
-static arm_rfft_fast_instance_f32 fftS;          /* 2048-point real FFT */
+static STFT_DTCM arm_rfft_fast_instance_f32 fftS;   /* 2048-point real FFT */
+/* DTCM copies of its tables: complex-FFT twiddles (1024), bit-reversal table,
+ * real-stage twiddles (2048); stft_init copies and repoints the instance.
+ * Measured gain is small (the ~190 k cycle FFTs were mostly ISR preemption,
+ * fixed by BUFFER_SIZE 32 in main.c: now ~130 k), but it keeps the FFT off
+ * the cache / flash path. */
+#define STFT_TW_C   2048                         /* twiddleCoef_1024[] */
+#define STFT_BR     1800                         /* ARMBITREVINDEXTABLE_1024_TABLE_LENGTH */
+#define STFT_TW_R   2048                         /* twiddleCoef_rfft_2048[] */
+static STFT_DTCM float    fftTwC[STFT_TW_C];
+static STFT_DTCM uint16_t fftBr[STFT_BR];
+static STFT_DTCM float    fftTwR[STFT_TW_R];
 
 static StaticTask_t stftTaskTCB;
 static StackType_t  stftTaskStack[512];          /* 2 KB: all buffers are static */
@@ -112,6 +129,11 @@ typedef struct {
 	uint32_t peaks;      /* peaks in the last frame */
 	uint32_t cycLast;    /* cycles of the last frame */
 	uint32_t cycMax;     /* worst frame */
+	uint32_t cycFwd;     /* last frame, by stage: window + forward FFT ... */
+	uint32_t cycPeak;    /* ... peak search ... */
+	uint32_t cycShift;   /* ... region shift (memset + loop) ... */
+	uint32_t cycInv;     /* ... inverse FFT ... */
+	uint32_t cycOla;     /* ... synthesis window + overlap-add */
 } StftDiag;
 volatile StftDiag stftDiag __attribute__((section(".dtcm_bss")));
 
@@ -174,7 +196,16 @@ void stft_init(float sampleRate) {
 	fir_design(intH, INT_TAPS, INT_FC, sampleRate);
 	for (int i = 0; i < INT_TAPS; i++) intH[i] *= (float) STFT_DEC;   /* zero-stuffing gain */
 
+	memset(&fftS, 0, sizeof fftS);                 /* DTCM is NOLOAD */
 	arm_rfft_2048_fast_init_f32(&fftS);
+	if (fftS.Sint.bitRevLength <= STFT_BR) {       /* tables -> DTCM, instance points at the copies */
+		memcpy(fftTwC, fftS.Sint.pTwiddle, sizeof fftTwC);
+		memcpy(fftBr, fftS.Sint.pBitRevTable, fftS.Sint.bitRevLength * sizeof(uint16_t));
+		memcpy(fftTwR, fftS.pTwiddleRFFT, sizeof fftTwR);
+		fftS.Sint.pTwiddle     = fftTwC;
+		fftS.Sint.pBitRevTable = fftBr;
+		fftS.pTwiddleRFFT      = fftTwR;
+	}
 }
 
 void stft_start_task(void) {
@@ -243,12 +274,14 @@ static inline float pk_mag2(int k) { return spec[2 * k] * spec[2 * k] + spec[2 *
 /* Frame ending at decimated sample count t (samples t-N .. t-1). */
 static void stft_frame(uint32_t t) {
 	const uint32_t t0 = t - STFT_N, msk = STFT_RING - 1;
+	uint32_t c0 = DWT->CYCCNT, c1, c2, c3, c4;
 
 	/* 1. window, rotate by -REF (rotated i = j - REF for j >= REF, j + M below) */
 	float *d = fbuf;
 	for (int j = STFT_REF; j < STFT_N; j++) *d++ = stftIn[(t0 + (uint32_t) j) & msk] * wa[j];
 	for (int j = 0; j < STFT_REF; j++)      *d++ = stftIn[(t0 + (uint32_t) j) & msk] * wa[j];
 	arm_rfft_fast_f32(&fftS, fbuf, spec, 0);
+	c1 = DWT->CYCCNT;
 
 	/* 2. peaks: local maxima over +-1 bin (k = 2 .. N/2-2, |X|^2 sliding) */
 	int np = 0;
@@ -268,6 +301,7 @@ static void stft_frame(uint32_t t) {
 		mp = mc;  mc = mn;
 	}
 	stftDiag.peaks = (uint32_t) np;
+	c2 = DWT->CYCCNT;
 
 	/* 3. move each region, gain at the target bin: Y[k + d] += X[k] u_p g[k + d]
 	 * (bins 0 and N/2 only carry a real part in the packing) */
@@ -285,7 +319,9 @@ static void stft_frame(uint32_t t) {
 			else { Y[2 * kp] += yr;  Y[2 * kp + 1] += yi; }
 		}
 	}
+	c3 = DWT->CYCCNT;
 	arm_rfft_fast_f32(&fftS, Y, fbuf, 1);              /* Y is destroyed */
+	c4 = DWT->CYCCNT;
 
 	/* 4. synthesis window on the last 2M frame samples j = N-2M+n: rotated
 	 * i = j - REF + N = N-M+n (n < M), j - REF = n-M (n >= M); overlap-add */
@@ -294,6 +330,11 @@ static void stft_frame(uint32_t t) {
 		stftOut[(o0 + (uint32_t) n) & om] += fbuf[STFT_N - STFT_M + n] * wsT[n];
 	for (int n = STFT_M; n < 2 * STFT_M; n++)
 		stftOut[(o0 + (uint32_t) n) & om] += fbuf[n - STFT_M] * wsT[n];
+
+	/* profile of this frame (wall-clock cycles incl. ISR preemption) */
+	uint32_t c5 = DWT->CYCCNT;
+	stftDiag.cycFwd = c1 - c0;  stftDiag.cycPeak = c2 - c1;  stftDiag.cycShift = c3 - c2;
+	stftDiag.cycInv = c4 - c3;  stftDiag.cycOla  = c5 - c4;
 }
 
 static void StartStftTask(void *argument) {

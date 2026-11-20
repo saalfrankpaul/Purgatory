@@ -64,7 +64,10 @@
  * I/D caches are on; the DMA buffers sit in an MPU non-cacheable region.
  * ============================================================================ */
 
-#define BUFFER_SIZE        8             /* I2S DMA block (samples). Small -> low I/O latency. */
+#define BUFFER_SIZE        32            /* I2S DMA block (int16 words, stereo, double-buffered): 8 frames per callback.
+                                          * Was 8 (2 frames): per-callback costs (ISR entry, HAL, oscillator state
+                                          * load/store) every 2 frames ate ~46 % CPU with 50 oscillators; now ~25-28 %
+                                          * (pvDiag.isrAvg ~20-23 k of 80 k). +~0.25 ms latency. */
 #define SAMPLERATE         47991          /* actual I2S rate (for the filter coefficients) */
 
 /* 1 = codec input copied straight to the output (both channels, bit-exact): no

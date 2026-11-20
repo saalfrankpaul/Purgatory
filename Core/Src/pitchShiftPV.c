@@ -175,9 +175,9 @@ typedef struct {
 	uint32_t peaks;       /* peaks found in the last hop */
 	uint32_t peaksCapped; /* peaks in the last hop beyond the PV_MAX_TRK list (the highest ones are lost) */
 	uint32_t noisePpm;    /* noise level (median bin) as partial amplitude, ppm of full scale */
-	uint32_t isrLast;     /* cycles of the last I2S callback (budget: 2 samples ~ 20 000) */
+	uint32_t isrLast;     /* cycles of the last I2S callback (budget: BUFFER_SIZE/4 frames x ~10 000, = 80 000 at 8 frames) */
 	uint32_t isrMax;      /* recent worst callback */
-	float    isrAvg;      /* average callback cycles (CPU share of the ISR = isrAvg / ~20 000) */
+	float    isrAvg;      /* average callback cycles (CPU share of the ISR = isrAvg / (BUFFER_SIZE/4 x ~10 000)) */
 	float    clipInDn;    /* recent peak |x| into the down voice's soft clipper (> ~0.5: audible saturation) */
 	float    clipInUp;    /* same, up voice */
 	uint32_t clipCntDn;   /* recent samples with |x| > 1 into the down voice's clipper (hard saturation) */

@@ -110,9 +110,10 @@ void audioEngineInit(void);   /* one-time pitch-engine init, before osKernelStar
  * in the hybrid 2x as well (H1 reamp: PV down ~5 dB under the granular up voice,
  * "way too quiet"). Applied after the PV soft clipper -> level, not drive. */
 #define PITCH_MAKEUP_DOWN  ((PE_GRAIN_DOWN || PITCH_ENGINE == PITCH_ENGINE_HYBRID) ? 2.0f : 1.0f)
-/* STFT up voice comes out at ~input level; 1.25x (+2 dB) keeps the up / down
- * balance of the granular-up hybrid (granular up ended up ~+2 dB over dry). */
-#define PITCH_MAKEUP_UP    (PE_GRAIN_UP ? 2.0f : (PE_STFT_UP ? 1.25f : 1.0f))
+/* STFT up voice comes out at ~input level (after its HP / LP / band limit);
+ * 2x (+6 dB) set by ear on hardware -> F_UP reamp: up ~+1..2.5 dB over the
+ * loopback, down ~+1..3 dB. */
+#define PITCH_MAKEUP_UP    (PE_GRAIN_UP ? 2.0f : (PE_STFT_UP ? 2.0f : 1.0f))
 
 /* USER CODE END Private defines */
 
