@@ -23,8 +23,9 @@
  *   ISR: decimate -> input ring; output ring read STFT_DELAY decimated samples
  *   late (2M synthesis support + task slack) -> interpolate.
  *
- *   Prototype + tuning: testdata/analysis/stft_pv.py (variant Q6h: 8192 / 512 /
- *   hop 256 at fs = 2048 / 128 / 64 here).
+ *   Prototype: testdata/analysis/stft_pv.py (variant Q6h: 8192 / 512 / hop 256
+ *   at fs = 2048 / 128 / 64 here); M and hop then tuned on hardware (192 / 32).
+ *   Design, measurements and tuning: docs/ARCHITECTURE.md section 7b.
  */
 
 #include "main.h"

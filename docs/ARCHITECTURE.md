@@ -3,8 +3,9 @@
 Deep-dive companion to [`../README.md`](../README.md). Covers the runtime model,
 the DSP algorithms, the concurrency scheme, and the numerical/timing reasoning.
 
-All application code is in [`../Core/Src/main.c`](../Core/Src/main.c) inside the
-`USER CODE` regions. Everything else (`SystemClock_Config`, `MX_*_Init`,
+Application code: [`../Core/Src/main.c`](../Core/Src/main.c) (inside the `USER CODE`
+regions), [`../Core/Src/pitchShiftPV.c`](../Core/Src/pitchShiftPV.c) and
+[`../Core/Src/pitchShiftSTFT.c`](../Core/Src/pitchShiftSTFT.c). Everything else (`SystemClock_Config`, `MX_*_Init`,
 `stm32h7xx_it.c`, `freertos.c`, HAL, startup) is CubeMX-generated and unmodified.
 
 ---
@@ -14,7 +15,7 @@ All application code is in [`../Core/Src/main.c`](../Core/Src/main.c) inside the
 ```
               ┌───────────────────────── STM32H750VB @ 480 MHz ──────────────────────────┐
    guitar ──► │ CS4270 ──I2S2(SPI2)── SAI/I2S RX ─DMA1_S1─┐                               │
-   in         │        ◄─I2S2───────── I2S TX     ─DMA1_S0─┤   adcData[64] / dacData[64]  │
+   in         │        ◄─I2S2───────── I2S TX     ─DMA1_S0─┤   adcData[32] / dacData[32]  │
               │                                            │   (ping-pong, half+full IRQ) │
               │   9 pots ──ADC1──DMA2_S0(circular)──────────┤   potData[9]                 │
               │   TIM3 (100 Hz) ──TRGO──► ADC1 trigger      │                             │
@@ -23,11 +24,13 @@ All application code is in [`../Core/Src/main.c`](../Core/Src/main.c) inside the
               └────────────────────────────────────────────┴─────────────────────────────┘
 ```
 
-* **Two pitch engines, compile-time selectable** via `PITCH_ENGINE` in
-  [`../Core/Inc/main.h`](../Core/Inc/main.h): `PITCH_ENGINE_GRANULAR` (2-head
-  granular + WSOLA, §5–§6) or `PITCH_ENGINE_PV` (phase-locked phase vocoder,
-  §7). Only one is compiled in. §2–§4 and §8 are common; §5–§6 are granular-only,
-  §7 is PV-only.
+* **Three pitch-engine configurations, compile-time selectable** via
+  `PITCH_ENGINE` in [`../Core/Inc/main.h`](../Core/Inc/main.h):
+  `PITCH_ENGINE_HYBRID` (**default**: STFT phase-vocoder up voice, §7b, + the
+  oscillator-bank down voice, §7), `PITCH_ENGINE_PV` (oscillator bank for both
+  voices, §7) or `PITCH_ENGINE_GRANULAR` (2-head granular + WSOLA, §5–§6). The
+  `PE_*` macros in `main.h` derive which engine renders which voice; only those
+  are compiled in. §2–§4 and §8 are common.
 * **Sample rate** 48 kHz nominal (`SAMPLERATE 47991` is the actual rate the PLL
   yields, used only for filter coefficients).
 * **Only the left channel** is processed; the right channel is written as 0 and
@@ -42,7 +45,7 @@ All application code is in [`../Core/Src/main.c`](../Core/Src/main.c) inside the
 | AXI / AHB (`HCLK`) | 240 MHz — this is what the AXI SRAM (`RAM_D1`) runs at |
 | Flash | 128 KB @ `FLASH_LATENCY_4` |
 | RAM — general | AXI SRAM `RAM_D1` (0x2400_0000, 512 KB) — output rings, `pvInRing`, task stacks, everything else |
-| RAM — phase-vocoder FFT scratch | **DTCM** (0x2000_0000, 128 KB) — 0-wait-state, off the AXI bus, no cache-miss latency (§7.8) |
+| RAM — FFT buffers of both engines | **DTCM** (0x2000_0000, 128 KB) — 0-wait-state, off the AXI bus, no cache-miss latency (§7.8, §7b.8); ~123 KB used in the hybrid |
 | RAM — DMA buffers | 256-byte `.dma_buffer` region in `RAM_D1`, MPU-marked non-cacheable |
 | I-cache | **ON** |
 | D-cache | **ON** |
@@ -70,11 +73,12 @@ Everything else (Flash, the rest of SRAM) keeps the Cortex-M7 default attributes
   there is no `SCB_CleanInvalidateDCache` maintenance anywhere and no class of
   stale-data bugs. `.dma_buffer` is `NOLOAD`; `main()` `memset`s it before
   starting the DMA.
-* The pitch engine keeps its **FFT scratch + analysis per-bin arrays** (`pvFrame`,
-  `pvSpec`, `pvMag`/`pvPhase`/… , the sine LUT) in **DTCM** — single-cycle, no
-  cache-miss/eviction cost during the strided FFT passes (§7.8).
-* **The FPU still matters a lot.** `arm_math.h` is linked but unused; the hot
-  path is plain `float` + `math.h`.
+* The engines keep their **FFT scratch + per-bin arrays** (`pvFrame`, `pvSpec`,
+  `pvMag2`, the sine LUT; the STFT's `fbuf` / `spec` / `Y`, window and FFT
+  tables) in **DTCM** — single-cycle, no cache-miss/eviction cost during the
+  strided FFT passes (§7.8, §7b.8).
+* **The FPU matters a lot.** The FFTs are CMSIS `arm_rfft_fast_f32`; everything
+  else is plain `float` + `math.h`.
 
 ---
 
@@ -82,26 +86,28 @@ Everything else (Flash, the rest of SRAM) keeps the Cortex-M7 default attributes
 
 | Peripheral | DMA | Mode | NVIC prio | Role |
 |---|---|---|---|---|
-| I2S2 (SPI2) TX | DMA1_Stream0 | circular | **5** | codec playback, `dacData[64]` |
-| I2S2 (SPI2) RX | DMA1_Stream1 | circular | **5** | codec capture, `adcData[64]` |
+| I2S2 (SPI2) TX | DMA1_Stream0 | circular | **5** | codec playback, `dacData[BUFFER_SIZE]` |
+| I2S2 (SPI2) RX | DMA1_Stream1 | circular | **5** | codec capture, `adcData[BUFFER_SIZE]` |
 | ADC1 (9 ch) | DMA2_Stream0 | circular | low | `potData[9]`, free-running |
 | I2C4 | — (blocking) | — | — | CS4270 register setup, once at boot |
 | TIM3 | — | — | — | 100 Hz update event → `TRGO` → ADC1 external trigger |
 
 The I2S is started once with
 `HAL_I2SEx_TransmitReceive_DMA(&hi2s2, dacData, adcData, BUFFER_SIZE)` and runs
-forever. The DMA is circular over the full `BUFFER_SIZE` (**8** `int16` slots),
+forever. The DMA is circular over the full `BUFFER_SIZE` (**32** `int16` slots),
 and the HAL raises two callbacks per lap:
 
 * `HAL_I2SEx_TxRxHalfCpltCallback` → first half ready
 * `HAL_I2SEx_TxRxCpltCallback` → second half ready
 
 Each sets `inBufPtr` / `outBufPtr` to the correct half and calls `processData()`.
-So `processData()` runs every `BUFFER_SIZE/2 = 4` slots (2 stereo frames) ≈
-**~42 µs**, and processes `n < (BUFFER_SIZE/2) - 1` stepping `n += 2` — **2
-left-channel samples** per call over the interleaved stereo buffer. The small
-block keeps I/O latency negligible; the per-call fixed cost (preset pick,
-`portYIELD`) is paid more often but is cheap.
+So `processData()` runs every `BUFFER_SIZE/2 = 16` slots (8 stereo frames) ≈
+**~167 µs**, and processes `n < (BUFFER_SIZE/2) - 1` stepping `n += 2` — **8
+left-channel samples** per call over the interleaved stereo buffer. The block
+was 8 slots (2 frames, ~42 µs) until the hybrid engine: the per-callback cost
+(ISR entry, HAL, preset pick, every oscillator's state loaded and stored once
+per block) then took ~46 % of the CPU with ~50 oscillators and starved the
+tasks; at 32 slots the ISR takes ~25 % for +~0.25 ms of I/O latency.
 
 **I2S pin drive strength.** `PC6 = I2S2_MCK` carries the codec master clock at
 ~12 MHz (256·Fs). CubeMX defaults the I2S GPIOs to `GPIO_SPEED_FREQ_LOW`
@@ -145,14 +151,17 @@ The ADC DMA IRQ is at a lower urgency and does no application work
 Shown for `PITCH_ENGINE_GRANULAR`. With `PITCH_ENGINE_PV` the middle context is
 `pvTask` instead of `wsolaTask`, and the ISR feeds the input block
 (`inputSample` + `pv_write` per sample), renders both voices once
-(`pv_render`, §7.5b), then mixes; `defaultTask` and the I/O framing are
-identical.
+(`pv_render`, §7.5b), then mixes. With `PITCH_ENGINE_HYBRID` (default) there are
+two engine tasks, `stftTask` (prio 17, §7b.3) above `pvTask` (prio 16); per input
+sample the ISR also calls `stft_process` (decimate, read the overlap-add ring,
+interpolate → up voice), and `pv_render` renders the down voice only.
+`defaultTask` and the I/O framing are identical.
 
 ```
-┌─ I2S DMA IRQ (prio 5, ~42 µs period) ────────────────────────────────────────┐
+┌─ I2S DMA IRQ (prio 5, ~167 µs period) ───────────────────────────────────────┐
 │ processData()                                                                │
 │   pick preset from foot-switches                                             │
-│   for each of 2 samples:                                                     │
+│   for each of 8 samples:                                                     │
 │     leftIn = HP 30 Hz (INPUT_HP_HZ)   ── DC / subsonic / hum out             │
 │     grainBuf[grainWrite]     = leftIn                                        │
 │     downOut = grainVoice(grainBuf, gvsDown)          ── may post a WSOLA job  │
@@ -161,7 +170,7 @@ identical.
 │     grainBufCorr[grainWrite] = 2nd-order Butterworth LP 160 Hz (leftIn)       │
 │     grainWrite = (grainWrite+1) & 8191                                       │
 │     ramp dryS/downS/upS → targets; clamp NaN/Inf                            │
-│     out = leftIn·2·dryS + (downOut·downS + upOut·upS)·PITCH_MIX_MAKEUP        │
+│     out = leftIn·2·dryS + downOut·downS·MAKEUP_DN + upOut·upS·MAKEUP_UP       │
 │   portYIELD_FROM_ISR(wsWoken)                                                │
 └─────────────────────────────────────────────────────────────────────────────┘
         │ vTaskNotifyGiveFromISR (when a grain is ~WSOLA_TASK_LEAD from wrapping)
@@ -189,7 +198,9 @@ identical.
 `dataReadyFlag == 0` so `processData` returns immediately) →
 `HAL_ADC_Start_DMA` → `HAL_TIM_Base_Start` → `audioEngineInit()` →
 `osKernelInitialize` → `osThreadNew(defaultTask)` + `osThreadNew(wsolaTask)` (or
-`pv_start_task()` for `PITCH_ENGINE_PV`) → `osKernelStart()`.
+`pv_start_task()` for `PITCH_ENGINE_PV`; `pv_start_task()` + `stft_start_task()`
+for `PITCH_ENGINE_HYBRID`, after `pv_init` / `stft_init` in `audioEngineInit`) →
+`osKernelStart()`.
 
 `dataReadyFlag` is raised **inside `StartDefaultTask`**, not in `main()`.
 Rationale: if audio were enabled before the scheduler is running, the first
@@ -200,7 +211,8 @@ wrap.
 ### 4.2 FPU flush-to-zero
 
 `FPSCR |= (3 << 24)` (FZ + DN) is set in three places: `main()`'s `SysInit`,
-`StartDefaultTask`, and the pitch task (`StartWsolaTask` / `StartPvTask`).
+`StartDefaultTask`, and the pitch tasks (`StartWsolaTask` / `StartPvTask` /
+`StartStftTask`).
 FreeRTOS lazily stacks the FPU context
 per task, so each task must set it once. Without FTZ, denormal `float`s — which
 appear naturally in a plucked note's exponential decay — trap into a slow
@@ -416,11 +428,12 @@ this lap. No lock on the buffers themselves is needed.
 
 ## 7. Phase-vocoder engine (`pitchShiftPV.c`)
 
-Selected at compile time with `PITCH_ENGINE PITCH_ENGINE_PV` in
-[`../Core/Inc/main.h`](../Core/Inc/main.h). When it is active, the entire granular
-block in `main.c` is `#if`'d out, and `audioEngineInit` / `processData` / the RTOS
-thread creation take their PV branches instead. Everything below lives in
-`pitchShiftPV.c`, wrapped in `#if PITCH_ENGINE == PITCH_ENGINE_PV`.
+Compiled with `PITCH_ENGINE_PV` (both voices) or `PITCH_ENGINE_HYBRID` (down
+voice only; the up voice is the STFT of §7b, `PE_PV_UP` 0) in
+[`../Core/Inc/main.h`](../Core/Inc/main.h). The granular block in `main.c` is then
+`#if`'d out, and `audioEngineInit` / `processData` / the RTOS thread creation take
+their PV branches instead. Everything below lives in `pitchShiftPV.c`, wrapped in
+`#if PE_PV`.
 
 The numbers quoted in this section come from hardware recordings (dry input +
 octave output, analysed offline) and from an offline replay of the tracker on
@@ -449,7 +462,7 @@ does cost is the **window fill** at a note's start (§7.5).
                                              long-window feed (+ refresh every 16 hops)
  once per block: pv_render(dn, up, ns)       peaks (+ close-pair split / injection)
    per listed track and voice:               match / birth / kill pvTrk[]
-     oAm += (oTg−oAm)·PV_AMP_K               oFr*, oTg* (attack comp, EQ)
+     oAm += (oTg−oAm)·oK                     oFr*, oTg*, oK (attack comp, EQ)
      oPh += oFr; wrap; Σ += oAm·sin_lut      pvOscList = loudest ≤ PV_OSC_MAX
    gain, clipper statistics, soft clip   ◄──────────────────────── params
 ```
@@ -466,17 +479,18 @@ does cost is the **window fill** at a note's start (§7.5).
 | `PV_MAX_BACKLOG` | 3 | drain-loop skip-ahead threshold (§7.7) — a safety net, not an operating mode. |
 | `PV_PEAK_FLOOR_REL`, `PV_FLOOR_*` | 0.01; 50 Hz / 2.5 kHz; ×0.01 / ×3 | frequency-weighted relative floor (§7.4) |
 | `PV_NOISE_REL` / `PV_ABS_FLOOR_AMP` / `PV_BIRTH_HYST` | 5 / 1e-4 (−80 dBFS) / 2 | noise floor and birth hysteresis (§7.4) |
-| `PV_HIRES_SPLIT`, `PV_HR_*`, `PV_INJECT_LIMIT`, `PV_STOP_*` | on | close-pair split and its gates (§7.5d) |
+| `PV_HIRES_SPLIT`, `PV_HR_*`, `PV_INJECT_LIMIT`, `PV_STOP_*` | on | close-pair split and its gates, incl. the motion gate `PV_HR_MOTION_*` (0.2 bins / 0.25 / hold 8 refreshes) (§7.5d) |
 | `PV_MAX_TRK` / `PV_TRK_TOL_BINS` / `PV_TRK_MISS` / `PV_TRK_KILL` | 64 / 1.0 / 6 / 18 | tracks / match tolerance (bins) / processed hops without a match before amplitude → 0 / before the slot is freed |
 | `PV_TRK_YOUNG_HOPS` / `PV_TRK_YOUNG_TOL` | 16 / 3.0 | wider match tolerance during a partial's first hops |
 | `PV_BIRTH_PHASE` | 1 | new oscillators start at the partial's measured phase (§7.5) |
 | `PV_ATTACK_COMP`, `PV_AC_*` | 1; cap 10, from ratio 1.15, until 90 % fill | attack compensation (§7.5) |
-| `PV_OSC_MAX` | 32 | oscillators the ISR runs (the loudest tracks) — hard cap on ISR load |
+| `PV_AC_ONSET_RISE` / `_LAG` / `_HOPS` | 1.4 (+3 dB) / 4 hops / 32 hops | attack detector: strongest bin up by RISE within LAG hops; tracks born within HOPS of it count as attack partials (attack compensation, fast ramp) |
+| `PV_OSC_MAX` | 64 (= `PV_MAX_TRK`) | oscillators the ISR runs (the loudest tracks) — hard cap on ISR load. With 32, bends overflowed the shortlist (dropped tracks stop dead, re-entering ones restart) → clicks. |
 | `PV_SIN_N` | 2048 | sine LUT (linear interpolation, error ~−130 dB) |
-| `PV_AMP_K` | 0.1 | per-sample amplitude one-pole (~1 ms); new oscillators start at amplitude 0, so no click |
+| `PV_AMP_K` / `PV_AMP_K_SLOW` / `PV_AMP_FAST_HOPS` | 0.1 (~1 ms) / 0.004 (~5 ms) / 24 hops | per-track amplitude one-pole `oK`: fast only during the first ~64 ms of a track born at an attack, slow otherwise (§7.5); new oscillators start at amplitude 0, so no click |
 | `PV_OSC_NYQ` | 3.04 rad/sample | a partial shifted past this is muted for that voice |
 | `PV_OUT_GAIN` / `PV_GAIN_DOWN` / `PV_GAIN_UP` | 1.0 / 1.0 / 1.0 | drive into the per-voice soft clipper (§9) |
-| `PV_EQ`, `PV_EQ_*` | on, 32 points, 25 Hz … 12 kHz | per-partial EQ (§7.5c) |
+| `PV_EQ`, `PV_EQ_*` | **off** (0); 32 points, 25 Hz … 12 kHz | per-partial EQ (§7.5c) |
 | `PV_TRIG_EXACT` | 0 | 1 = libm `atan2f` instead of the polynomial (A/B) |
 
 ### 7.4 Analysis — once per hop
@@ -533,9 +547,19 @@ transformed (`arm_rfft_fast_f32`, `PV_ANA`). Then:
    treated as a fill); from then on its target is divided by `r(x)` (capped at
    `PV_AC_MAX`) and x advances one hop per hop until `PV_AC_X_END`. Hardware: the
    delay of the up voice to half level, over the dry, went from ~47 ms to ~26 ms.
+   **Only partials of a real attack** are compensated (`acArm`, born within
+   `PV_AC_ONSET_HOPS` of the attack detector firing): partials re-born mid-note
+   by bends or vibrato also show a rising magnitude and burst by up to +20 dB
+   otherwise (bend re-amp).
 4. **Targets** per live track: `oFrDn = freq·0.5`, `oFrUp = freq·2` (0 = muted
    past `PV_OSC_NYQ`), `oTg* = amp·PV_AMP_SCALE` (·attack comp) `·pv_eq_lut()`.
-5. **Shortlist** `pvOscList`: the ≤ `PV_OSC_MAX` tracks with the highest
+5. **Amplitude ramp** `oK` per track: `PV_AMP_K` (~1 ms) for the first
+   `PV_AMP_FAST_HOPS` of a track born at an attack (`onsetBorn`), `PV_AMP_K_SLOW`
+   (~5 ms) for everything else. With one fast ramp for all, partials born or
+   dying mid-chord (and short-lived junk tracks) switched in ~1 ms — crackle on
+   chords and power chords; a global fast/slow switch instead clicked in palm
+   mutes. Per-track fixes both (chord re-amps against the reference octaver).
+6. **Shortlist** `pvOscList`: the ≤ `PV_OSC_MAX` tracks with the highest
    `max(oTg*, oAm*)`; last hop's members get ×1.6 (hysteresis); a track re-entering
    the list has its phase advanced over the hops it sat out. `memcpy`, `__DMB()`,
    then `pvOscN`.
@@ -558,7 +582,7 @@ still-active track runs one loop per voice over the block
 (oscillator-outer / sample-inner, state in registers):
 
 ```
-oAm += (oTg − oAm) · PV_AMP_K
+oAm += (oTg − oAm) · oK
 oPh += oFr;  if (oPh ≥ 2π) oPh −= 2π
 out[s] += oAm · pv_sin_lut(oPh)
 ```
@@ -567,8 +591,11 @@ then per sample gain, clipper statistics and `pv_softclip` (tanh-Padé). The
 earlier per-sample `pv_read_down/up` re-loaded every track's state per sample and
 cost ~110 cycles per oscillator-sample at `-Og` (`isrMax` ~14 000 of ~20 000 —
 most of the CPU, which is why the task missed its budget); block rendering and
-`-O2` for this file brought `isrMax` below 10 000. Below `pvSteady` (startup
-backlog) the voices are silent.
+`-O2` for this file brought `isrMax` below 10 000 (2 samples per callback then).
+With 64 oscillators and 2-sample blocks the per-callback overhead grew to ~46 %
+of the CPU; 8-sample blocks (`BUFFER_SIZE` 32, §2) bring the hybrid ISR to
+`isrAvg` ~20 000 of 80 000 cycles. Below `pvSteady` (startup backlog) the voices
+are silent.
 
 ### 7.5c Per-partial EQ (`PV_EQ`)
 
@@ -577,6 +604,8 @@ it — the down octave goes dull, the up octave thin. A fixed gain-vs-frequency
 curve per voice (`pvEqDn` / `pvEqUp`, 32-point LUT over log-frequency, built in
 `pv_init` from the `cpDn` / `cpUp` control points) is applied to each track's
 target in the task (`pv_fast_log2` + lerp), so the ISR cost is zero.
+Currently **off** (`PV_EQ 0`): in the hybrid the down voice sounded right
+without it; the curve is kept for tuning.
 
 ### 7.5d Close pairs — the long-window split (`PV_HIRES_SPLIT`)
 
@@ -615,6 +644,7 @@ rate).
 | young (`PV_HR_YOUNG_RATIO`) | long-window amplitude in the lobe < 0.5 × the 4096 lobe's | a new note is still mostly absent from the long window, whose frequency for it is biased → undertones at chord changes |
 | transition (`PV_HR_MOVE_LO/HI`) | a long-window peak in the lobe is new, or changed since the previous refresh by > ×1.1 up or down (band 0) / rose by > ×1.2 (band 1) | on a quick change between close notes (C3 ↔ D3, 1.3 bins) the old note still fills the long window, passes the young gate, and the lobe was split onto the **old** frequency: the voice stayed on the previous note for 130–160 ms, longer the lower the note. Band 1 has no fall test: its partials beat by more than 10 % per refresh, and a fall test there undid the pair fix. |
 | stop (`PV_STOP_*`) | strongest bin < 0.25 × its ~150 ms peak hold | the long window holds a stopped note for ~300 ms → ghost octave after stopping |
+| motion (`PV_HR_MOTION_*`) | a strong long-window peak (> 0.25 × the band's strongest) moved > 0.2 long-window bins since the last refresh, or vanished without an attack → the whole band neither splits nor injects for 8 refreshes (~340 ms, longer than the window) | bends / vibrato / slides: the ~300 ms window still holds the old or an averaged pitch, and split / injection added a partial at that stale pitch next to the moving one — bursts and clicks while bending, worse higher up the neck (`pvDiag.hrMotion`) |
 
 Results on hardware (same chord): up B3 −0.6 cents, C4 −0.5 cents; down B3
 +0.8 cents at normal level. Replay of the C3 ↔ D3 passage: worst note change
@@ -632,14 +662,14 @@ hops (~2.7 s).
 | field | meaning | healthy |
 |---|---|---|
 | `hopCyc`, `hopCycMax` | last / recent worst full hop, wall-clock cycles incl. ISR preemption | < ~1.2 M |
-| `cycFft`, `cycPeaks`, `cycTrk` | split of the last hop: window + FFT / |X|², noise, peaks, split / matching, targets, shortlist | |
+| `cycFft`, `cycPeaks`, `cycTrk` | split of the last hop: window + FFT / \|X\|², noise, peaks, split / matching, targets, shortlist | |
 | `lagMax`, `skips` | recent worst backlog / backlog-cap skips since boot | 1 / not climbing |
-| `isrLast`, `isrMax`, `isrAvg` | I2S callback cycles (budget ~20 000 for 2 samples) | `isrMax` < ~12 000 |
+| `isrLast`, `isrMax`, `isrAvg` | I2S callback cycles (budget `BUFFER_SIZE/4` × 10 000 = 80 000 for 8 samples) | `isrAvg` ~20 000, `isrMax` < ~35 000 (hybrid) |
 | `trkActive`, `oscN`, `oscDrop` | active tracks / oscillators the ISR runs / shortlist drops since boot | |
 | `births`, `deaths`, `jumps` | since boot; `jumps` = a settled track moved > 0.5 bin in one hop | not climbing in silence |
 | `peaks`, `peaksCapped` | peaks in the last hop / beyond the 64-entry list | `peaksCapped` 0 |
 | `noisePpm` | noise level (median bin) as partial amplitude, ppm of full scale | |
-| `hrN`, `splits`, `injected`, `hrYoung`, `hrMoving`, `stopped` | long-window list size / split lobes / injected peaks / lobes held back by the young / transition gate / stop state | |
+| `hrN`, `splits`, `injected`, `hrYoung`, `hrMoving`, `hrMotion`, `stopped` | long-window list size / split lobes / injected peaks / lobes held back by the young / transition gate / band refreshes held by the motion gate / stop state | |
 | `clipInDn/Up`, `clipCntDn/Up` | recent peak into the soft clippers / samples above 1.0 | < ~0.5 / 0 |
 | `inPeak`, `outPeak`, `adcClips`, `limGain` | recent input peak / mix peak before the limiter / input samples at ADC full scale / lowest limiter gain (§9) | < ~0.5 / < 1 / 0 / 1.0 |
 
@@ -695,6 +725,183 @@ per recording; `pvDiag` read alongside.
 
 ---
 
+## 7b. STFT up voice (`pitchShiftSTFT.c`)
+
+Selected with `PITCH_ENGINE_HYBRID` (`PE_STFT_UP`). It renders the **up** voice;
+`pitchShiftPV.c` (§7) then renders only the down voice (`PE_PV_UP` 0). Everything
+below lives in `pitchShiftSTFT.c`, API in `pitchShiftSTFT.h`: `stft_init`,
+`stft_start_task`, `stft_process` (ISR, per sample), `stft_woken_take`.
+
+### 7b.1 Why this shape
+
+The oscillator bank (§7) resynthesises bare sines: clean and stable, but the
+octave-up sounded synthetic next to the granular up voice, which kept the pick
+attack and body noise but warbled on chords (§5–§6). A phase vocoder that moves
+each spectral peak **together with its whole lobe** keeps the noise and
+transients around every partial (sounds like a guitar) and still treats every
+partial separately (chords). Its classic cost is latency (an STFT delays by
+about half its window: ~85 ms for 4096 points at 48 kHz). Two measures bring that
+down without losing frequency resolution:
+
+* **Low-delay asymmetric windows** (after Mauler / Martin): the analysis window
+  is the rising half of a long Hann over N − M samples followed by the falling
+  half of a short Hann over M; the synthesis window is non-zero only on the last
+  2M samples, chosen so that analysis × synthesis = Hann(2M) there. Frequency
+  resolution comes from the long part, the output delay only from 2M.
+* **Quarter rate.** The up voice is low-passed at ~5.5 kHz anyway, so input above
+  ~2.75 kHz cannot contribute. The ISR decimates by 4, the vocoder runs at
+  fs/4 ≈ 12 kHz — a 2048-point FFT there has the bins and window length of 8192
+  points at 48 kHz for a quarter of the work — and the ISR interpolates back.
+
+The algorithm was prototyped offline first (`testdata/analysis/stft_pv.py`, numpy,
+on the hardware DI recordings); of the rendered variants, "Q6" (N 8192, M 512,
+hop 256 at 48 kHz) sounded best and was ported; M and the hop were then tuned on
+the pedal (§7b.6).
+
+### 7b.2 Parameters
+
+Vocoder lengths are in decimated samples (fs/4 ≈ 11 998 Hz).
+
+| | value | |
+|---|---|---|
+| `STFT_DEC` | 4 | decimation / interpolation factor |
+| `STFT_N` | **2048** (171 ms, 5.9 Hz bins) | analysis length. B3 / C4 (12.6 Hz apart) are resolved. 4096 would double the CPU and the flash tables for no audible gain in the prototype. |
+| `STFT_M` | **192** | short window part; synthesis support 2M = 32 ms. 128 → 192 removed the "fighting" high notes in chords, for +10.7 ms. |
+| `STFT_HOP` | **32** (2.7 ms) | frame period; power of two, ≤ M, and 2M a multiple of it (`#error` otherwise: the synthesis windows only sum flat then). 16 overloads the CPU next to the PV down voice. |
+| `STFT_SLACK` | 24 (2 ms) | output delay beyond 2M = the time `stftTask` has to finish a frame. 64 was compared blind: no better. |
+| `STFT_DELAY` | 2M + SLACK = 408 (34 ms) | output read delay |
+| `STFT_RING` / `STFT_ORING` | 4096 / 1024 | input ring (≥ N + slack) / overlap-add ring (> DELAY + HOP) |
+| `STFT_FLOOR` | 2.5e-5 (\|X\|², ≈ −100 dB re full scale) | peaks below are ignored |
+| `DEC_TAPS` / `DEC_FC` | 48 / 5.5 kHz | decimator, Blackman-windowed sinc: flat to ~2.7 kHz; what aliases lands beyond the octave's band |
+| `INT_TAPS` / `INT_FC` | 160 / 5.9 kHz | interpolator (40 taps per phase): flat to ~5 kHz, images of the 4× upsampling ≥ 6.7 kHz suppressed |
+| `UP_HP_HZ` / `UP_HP_ORDER` | 100 Hz / 2 | Butterworth high-pass magnitude on the output bins (order 0 = off) |
+| `UP_LP_HZ` / `UP_LP_ORDER` | 5.5 kHz / 2 | Butterworth low-pass magnitude on the output bins |
+| `BAND_TOP_HZ` / `BAND_TAPER_HZ` | 5.5 kHz / 1 kHz | band end: raised-cosine to 0 from 4.5 to 5.5 kHz (Nyquist at the quarter rate is 6 kHz) |
+
+HP, LP and band end are one precomputed gain per output bin (`gainT`), applied
+while the bins are moved: no filter cost at all.
+
+### 7b.3 Data flow
+
+```
+ ISR (stft_process, per input sample)              stftTask (prio 17, static 2 KB stack)
+ ────────────────────────────────────              ─────────────────────────────────────
+ decimator history; every 4th sample:              ulTaskNotifyTake(pdTRUE, ∞)
+   xd = 48-tap FIR                                 while (stftHopDone != stftHopReady):
+   stftIn[n & 4095] = xd                             > 1 hop behind: skip to the newest
+   yd = stftOut[(n − DELAY) & 1023]; slot = 0          (stftDiag.skips)
+   every HOP'th: __DMB(), stftHopReady++,            stft_frame(stftHopDone·HOP)
+     vTaskNotifyGiveFromISR ──────────────────►      slot already read? → stftDiag.late
+ polyphase interpolation of yd (40 taps / phase)     still behind → overload++, vTaskDelay(1)
+   → upOut                                 ◄───────── overlap-add into stftOut
+```
+
+`stftTask` runs one priority above `pvTask`: a frame must land within
+`STFT_SLACK`, whereas the PV analysis can absorb a short backlog (§7.7). If the
+STFT task itself falls behind it yields a tick (`overload`) rather than starve
+`pvTask` — the up voice then skips frames instead of the down voice going silent.
+
+### 7b.4 One frame
+
+For the frame ending at decimated sample t (samples t − N … t − 1):
+
+1. **Window and rotate.** `x · wa`, rotated by −`STFT_REF` (= N − M, the peak of
+   the analysis window) so phases are referenced to the window peak; 2048-point
+   `arm_rfft_fast_f32`.
+2. **Peaks.** Local maxima of |X|² over ±1 bin above `STFT_FLOOR`. Sub-bin offset
+   d from a parabola through the log2 magnitudes (`fast_log2`; it only decides the
+   rounding), target bin `round(2·(k + d))`, shift `D = target − k`, and the
+   peak's unit phasor `u = X[k]/|X[k]|`.
+3. **Regions.** Every bin belongs to its nearest peak (boundary at the midpoint
+   between neighbouring peaks) and moves by that peak's D:
+   `Y[k + D] += X[k] · u · gainT[k + D]`.
+   For an exact octave a partial's output phase is twice its input phase.
+   Multiplying by `u` adds the peak's phase once, so the peak bin gets 2φ while
+   every other bin of the lobe keeps its phase *relative* to the peak (identity
+   phase locking). No `atan2`, no phase unwrapping, no phase state from frame to
+   frame.
+4. **Inverse FFT, synthesis window, overlap-add.** Only the last 2M samples of the
+   frame are used: `× wsT` (Hann(2M) / `wa`, scaled by HOP / ΣHann(2M)) and added
+   into `stftOut` at t − 2M … t − 1.
+
+### 7b.5 Latency
+
+The frame ending at t writes output slots t − 2M … t − 1; the ISR reads slot
+n − `STFT_DELAY` when it writes decimated sample n, i.e. the first slot of that
+frame at n = t + `STFT_SLACK`. So the task has `STFT_SLACK` decimated samples
+(2 ms) after the hop boundary; the up voice's delay is fixed:
+
+```
+2M + SLACK  = 408 / 11 998 Hz   = 34.0 ms
+FIR delays  (23.5 + 79.5) / 48 kHz ≈ 2.1 ms
+I/O blocks + codec             ≈ 1.0 ms
+                               ≈ 37 ms   (measured: 37.1 ms to 50 % on every note)
+```
+
+The reference octaver reaches 50 % after ~27 ms (80 %: 37 vs our 40 ms). M 128
+would give ~26 ms.
+
+### 7b.6 Tuning on hardware
+
+* **M 128 → 192.** With M 128 the high notes of some chords (A and G of the chord
+  DI) jumped — "notes fighting each other to be heard"; the reference octaver
+  did not. M 192 removed it by ear. Not reproduced by the offline model: its
+  output differed audibly from the pedal on the same input, so this was decided
+  on the pedal.
+* **Hop.** A smaller hop sounded smoother at first, but M turned out to be the
+  real lever; at M 192, hop 32 is enough. 16 overloads the CPU next to the PV
+  voice (`pvDiag.lagMax` 5, skips); 32 fits.
+* **Slack.** 24 vs 64 in a blind A/B: no audible gain → 24.
+* **Tried offline, not adopted** (no consistent improvement on the chord DI):
+  target hysteresis between frames, regions for weak peaks only, minimum region
+  widths, N 4096, a steeper decimator, per-bin instead of identity locking.
+
+**Final re-amp** (same DI as the reference octaver; share of pitch measurements
+> 25 cents off): single notes 0.2 % (reference 0.4 %), palm mutes 15.6 % (27.3 %),
+Cmaj7 14.6 % (14.0 %), Emaj7 26 % (28 %), power chords 3.2 % (2.1 %), high dyads
+6.4 % (6.8 %). No clicks outside pick attacks. Levels +0.6 … +2.5 dB over the
+dry (makeup 2.0). In silence the octaved input hiss sits at −85 dBFS
+(200 Hz – 3 kHz; reference −92); a higher `STFT_FLOOR` would gate it.
+
+### 7b.7 Diagnostics (`stftDiag`)
+
+In DTCM like `pvDiag`, so the debugger sees current values.
+
+| field | meaning | healthy |
+|---|---|---|
+| `frames` | frames processed since boot | rising |
+| `late` | frames that finished after their first output slot was read | 0 |
+| `skips` | frames skipped because the task was > 1 hop behind | 0 |
+| `overload` | times the task was still behind after a frame (yielded a tick) | 0 |
+| `peaks` | peaks in the last frame | ~10 sustained, hundreds at attacks |
+| `cycLast`, `cycMax` | last / worst frame, wall-clock cycles incl. ISR preemption | < HOP · 4 · 10 000 = 1.28 M at hop 32 |
+| `cycFwd`, `cycPeak`, `cycShift`, `cycInv`, `cycOla` | last frame by stage: window + FFT / peaks / region shift / inverse FFT / OLA | ~126 k / 60–80 k / 80 k / 138 k / 6 k |
+
+### 7b.8 Concurrency and memory
+
+| State | Written by | Read by | Protection |
+|---|---|---|---|
+| `stftIn` | ISR | task | the task only reads frames whose hop `stftHopReady` already counted; `__DMB()` before `stftHopReady++` |
+| `stftW`, `stftHopReady` | ISR | ISR; task | `uint32` aligned = atomic |
+| `stftOut` | task (adds), ISR (reads + zeroes) | both | the task adds only to slots ≥ `STFT_SLACK` ahead of the ISR's read position; a violation is counted (`late`), not prevented |
+| `stftHopDone`, `spec`, `Y`, `fbuf` | task | task | task-only |
+| `stftWoken` | ISR | ISR | taken + cleared each block |
+
+| buffers | where | size |
+|---|---|---|
+| `wa`, `fbuf`, `spec`, `Y` (2048 floats each), the FFT instance and copies of its twiddle / bit-reversal tables, `stftDiag` | **DTCM** | ~52 KB (with the PV engine's ~70 KB: ~123 of 128 KB) |
+| `stftIn`, `stftOut`, `wsT`, `gainT`, FIR coefficients / histories, task stack | D-cached AXI | ~28 KB |
+| CMSIS 2048 rfft tables | flash `.rodata` | ~20 KB |
+
+**CPU.** Per frame ~0.43–0.52 M wall-clock cycles of the 1.28 M period at hop 32
+(the two FFTs are about half of it); `pitchShiftSTFT.c` is compiled at `-O2`
+like `pitchShiftPV.c` (§7.8). The ISR side costs one 48-tap FIR output per 4
+input samples plus a 40-tap interpolation per sample. With `BUFFER_SIZE` 8 the
+FFT stages took ~1.4–1.7× as long — the ISR preempted the task every 2 frames and
+ate ~46 % of the CPU; `BUFFER_SIZE` 32 (§2) cut that to ~25 %.
+
+---
+
 ## 8. Control path
 
 * ADC1 samples all 9 pots into `potData[9]` via circular DMA, triggered by TIM3
@@ -745,12 +952,14 @@ on hard strums. Once the input level is right the mix should peak ~0.8 and the
 limiter rarely act.
 
 Mix (`processData`, before the limiter and the clamp):
-`leftOut = leftIn·2·dryS + (downOut·downS + upOut·upS)·PITCH_MIX_MAKEUP`.
+`leftOut = leftIn·2·dryS + downOut·downS·PITCH_MAKEUP_DOWN + upOut·upS·PITCH_MAKEUP_UP`.
 The dry term carries a fixed `×2` so a full dry pot is unity at the output; the
-`PITCH_MIX_MAKEUP` makeup is **wet-only** — `2.0f` for `PITCH_ENGINE_GRANULAR`
-(windowed grain voices come out ~0.5–0.7×), `1.0f` for `PITCH_ENGINE_PV` (the
+makeups are **wet-only**, per voice (`main.h`): `2.0f` for granular voices
+(windowed grains come out ~0.5–0.7×), `1.0f` for `PITCH_ENGINE_PV` (the
 oscillator bank scales itself to unity and has its own per-voice gain + soft
-clipper).
+clipper), and in the hybrid `2.0f` for both (set by ear; the final re-amp has the
+up voice +0.6 … +2.5 dB and the down voice +1.2 … +3.1 dB over the dry at equal
+pot positions).
 
 ---
 
@@ -781,6 +990,16 @@ Only one engine's buffers are linked (the other side is `#if`'d out).
 | CMSIS twiddles (4096 rfft + 2048 cfft, 512 rfft + 256 cfft) | flash `.rodata` | ~45 KB; whole image ~101 KB of 128 |
 | `adcData`+`dacData`+`potData` | `.dma_buffer` (non-cacheable, `RAM_D1`) | 256 B |
 
+**RAM — `PITCH_ENGINE_HYBRID`**: the PV table above (its up-voice state unused)
+plus the STFT (§7b.8): ~52 KB more DTCM (~123 KB of 128 in all), ~28 KB AXI, and
+~20 KB of 2048-rfft tables in flash — the image is **~124 KB of 128 KB**.
+
+**CPU — `PITCH_ENGINE_HYBRID`** (measured, `pvDiag` / `stftDiag`, M 192 / hop 32,
+`BUFFER_SIZE` 32): ISR `isrAvg` ~20 000 of 80 000 cycles (~25 %); STFT frame
+~0.43–0.52 M wall-clock of 1.28 M; PV hop ~0.6 M of 1.28 M (`hopCycMax` ~1.36 M on
+attacks, `lagMax` 1, no skips); `stftDiag.late` / `overload` 0. Hop 16 for the
+STFT does not fit (PV `lagMax` 5, skips).
+
 **CPU — `PITCH_ENGINE_GRANULAR`** (very rough; the granular engine predates the
 caches being enabled — it's fine either way):
 
@@ -795,7 +1014,8 @@ caches being enabled — it's fine either way):
 **CPU — `PITCH_ENGINE_PV`** (measured with `DWT->CYCCNT`, `pvDiag`; engine file at `-O2`):
 
 * **ISR**: the oscillator bank, ≤ `PV_OSC_MAX` tracks × 2 voices, rendered per
-  block (§7.5b) — `isrMax` < 10 000 of the ~20 000-cycle callback budget.
+  block (§7.5b) — `isrMax` < 10 000 of the ~20 000-cycle budget of a 2-sample
+  callback (`PITCH_ENGINE_PV`, 32 oscillators, `BUFFER_SIZE` 8 at the time).
 * **Task, per hop**: 4096 FFT + |X|² + noise level + peaks (sqrt / atan2 per peak
   only) + long-window feed (and a 512-point refresh every 16 hops) + matching +
   targets + shortlist — `hopCycMax` < 1.2 M wall-clock cycles (budget ~1.28 M),
@@ -803,7 +1023,7 @@ caches being enabled — it's fine either way):
 * Load-bearing: both caches on, the FFT scratch / per-bin arrays / LUTs in DTCM,
   `-O2` for `pitchShiftPV.c` (§7.8).
 
-**Timing headroom.** The ISR must finish its 2 samples well inside the ~42 µs
+**Timing headroom.** The ISR must finish its 8 samples well inside the ~167 µs
 callback period; the `wsolaTask` search for a head must finish before that head wraps
 (`grainSize / rate` samples after it was armed ≈ several ms of slack at
 `WSOLA_TASK_LEAD = 0.22`). If a search is late, the grain simply reuses the
@@ -838,7 +1058,7 @@ Granular engine (for the PV engine see §7.7):
 
 | Symptom | Likely cause | Lever |
 |---|---|---|
-| periodic tremolo / dropouts across the whole output (dry too) | ISR overrunning its ~42 µs callback slot | shrink per-sample work, raise `BUFFER_SIZE`, keep WSOLA out of the ISR |
+| periodic tremolo / dropouts across the whole output (dry too) | ISR overrunning its ~167 µs callback slot | shrink per-sample work, raise `BUFFER_SIZE`, keep WSOLA out of the ISR |
 | warble on sustained single notes | WSOLA not locking | `WSOLA_WIN` (≥ period), `WSOLA_SEARCH` (≥ period), `WSOLA_WIN_STEP` (coarser = smoother metric) |
 | warble worse the lower you play | search range < low-note period, or `WSOLA_WIN` too short | raise `WSOLA_SEARCH*` / `WSOLA_WIN*`, raise `GRAIN_BASE*` to make room |
 | high single notes (above ~G4) track erratically or the octave "drops out" on them | `WSOLA_SEARCH_LP_HZ` too low — their fundamental is below the search low-pass cutoff, so the search has nothing to lock to | raise `WSOLA_SEARCH_LP_HZ` |
@@ -863,9 +1083,21 @@ PV engine (`PITCH_ENGINE_PV`) — oscillator-bank synthesis:
 | dropouts across the whole output incl. dry | ISR overrun | `isrMax`; lower `PV_OSC_MAX`; check the file is at `-O2` |
 | `lagMax` > 1, `skips` climbing | hop over its budget | check `-O2` for the engine file, `hopCycMax`, `cycFft/cycPeaks/cycTrk` |
 | crunchy attacks on hard strums | soft clippers driven past ~1 / input clipping | `clipIn*`, `inPeak`, `adcClips`; gain staging (§9) |
-| constant faint tone at 375 Hz (and 750 Hz in the up voice) in silence | CPU load at the hop rate coupling into the analog side; the tracker plays the input copy an octave up | hardware (supply / ground around the codec); not a firmware fault |
+| constant faint tone at 375 Hz (and 750 Hz in the up voice) in silence | CPU load at the hop rate coupling into the analog side; the tracker plays the input copy an octave up | hardware (supply / ground around the codec); gone on PCB V1.3 (lines now < −110 dBFS); not a firmware fault |
 | up octave aliases on high notes | partial shifted past Nyquist | `PV_OSC_NYQ` (< π) |
-| flash `.rodata` overflow | a generic `arm_rfft_fast_init_f32` linked every table | length-specific inits only (4096 and 512) |
+| flash `.rodata` overflow | a generic `arm_rfft_fast_init_f32` linked every table | length-specific inits only (4096, 2048 and 512) |
+| down voice gone / stuck after enabling the STFT | `pvTask` starved by `stftTask` (prio 17) | `stftDiag.overload` > 0 → the STFT is over its budget: `-O2` for `pitchShiftSTFT.c`, larger `STFT_HOP`, check `pvDiag.isrAvg` |
+
+STFT up voice (`PITCH_ENGINE_HYBRID`, §7b):
+
+| Symptom | Likely cause | Lever |
+|---|---|---|
+| high notes of chords "fighting" / jumping | synthesis support too short | `STFT_M` up (192 now; +0.17 ms delay per step) |
+| crackle / gaps on the up voice only | frames late or skipped | `stftDiag.late` / `skips` / `cycMax` vs the period; `STFT_SLACK`, `STFT_HOP` |
+| `pvDiag.lagMax` > 1 with the hybrid only | STFT + ISR leave the PV task too little | `STFT_HOP` up (16 does not fit), `pvDiag.isrAvg` (`BUFFER_SIZE`) |
+| ripple at the frame rate on held notes | 2M not a multiple of the hop | prevented by the `#error`; keep the check |
+| hiss on the up voice in silence (−85 dBFS) | octaved input noise above `STFT_FLOOR` | raise `STFT_FLOOR` (softer decays get cut) |
+| up octave too dull / too bright / boomy | output EQ | `UP_LP_HZ` / `UP_LP_ORDER`, `UP_HP_HZ` / `UP_HP_ORDER` (≤ 5.5 kHz) |
 
 ---
 
@@ -894,6 +1126,13 @@ PV engine (`PITCH_ENGINE_PV`) — oscillator-bank synthesis:
   material and the dry path.
 * **PV on noisy/distorted input.** The sine model is weak where the signal isn't
   a sum of stable partials.
+* **STFT up voice.** ~37 ms to half level (reference octaver ~27 ms), set by
+  `STFT_M` 192; the band ends at ~5.5 kHz (quarter rate); close intervals (add2,
+  maj7) beat an octave up as they do in the reference. A shorter delay at the
+  same chord stability would need a different trade (e.g. analysis at fs/8 with a
+  1024 FFT to free CPU for a smaller hop / M), not tried yet.
+* **Flash.** ~124 of 128 KB. Next steps if it runs out: build the 2048-rfft
+  tables in RAM at boot, or the pin-compatible STM32H743VI (2 MB).
 * **One footswitch layer.** The 3 presets are `{Red, Blue, Green}` via 2
   switches; a third switch or a latch could add more.
 
@@ -904,8 +1143,9 @@ PV engine (`PITCH_ENGINE_PV`) — oscillator-bank synthesis:
 | File | Contents |
 |---|---|
 | `Core/Src/main.c` — `USER CODE` regions | dispatch + shared bits: `audioEngineInit`, `processData`, `StartDefaultTask`; granular engine (`#if PITCH_ENGINE_GRANULAR`): `grainReadAt`, `grainCorr[Up]`, `grainWsolaSearch[Up]`, `wsolaArm`, `grainVoice[Up]`, `wsTake`, `StartWsolaTask` |
-| `Core/Src/pitchShiftPV.c` / `Core/Inc/pitchShiftPV.h` | pitch engine (`#if PITCH_ENGINE_PV`): FFT analysis + long-window split + peak tracking + EQ + shortlist (`pv_process_hop`, task) → oscillator bank + soft clipper (`pv_render`, ISR), `pvDiag`. API `pv_init`/`pv_start_task`/`pv_write`/`pv_render`/`pv_woken_take`/`pv_io_peaks`/`pv_isr_cycles` |
-| `Core/Inc/main.h` — `USER CODE BEGIN Private defines` | `PITCH_ENGINE` selector, `PITCH_RATIO_DOWN/UP`, `PITCH_MIX_MAKEUP` |
+| `Core/Src/pitchShiftSTFT.c` / `Core/Inc/pitchShiftSTFT.h` | STFT up voice (`#if PE_STFT_UP`, hybrid): decimator / interpolator (`stft_process`, ISR) → frames (`stft_frame`, `stftTask`), `stftDiag`. API `stft_init`/`stft_start_task`/`stft_process`/`stft_woken_take` (§7b) |
+| `Core/Src/pitchShiftPV.c` / `Core/Inc/pitchShiftPV.h` | oscillator-bank engine (`#if PE_PV`): FFT analysis + long-window split + peak tracking + EQ + shortlist (`pv_process_hop`, task) → oscillator bank + soft clipper (`pv_render`, ISR), `pvDiag`. API `pv_init`/`pv_start_task`/`pv_write`/`pv_render`/`pv_woken_take`/`pv_io_peaks`/`pv_isr_cycles` |
+| `Core/Inc/main.h` — `USER CODE BEGIN Private defines` | `PITCH_ENGINE` selector, `PE_*` voice macros, `PITCH_RATIO_DOWN/UP`, `PITCH_MAKEUP_DOWN/UP` |
 | `Core/Src/codecSetup.c` / `.h` | CS4270 reset + register config over I2C4 (slave mode, HPF off, right channel muted) |
 | `Core/Src/freertos.c` | CubeMX RTOS scaffold, unused by the app |
 | `Core/Src/stm32h7xx_it.c` | ISR vectors — DMA1_S0/S1 (I2S), DMA2_S0 (ADC), TIM1 tick |
