@@ -8,3 +8,6 @@
 
 # Recordings / measurement data (local only)
 /testdata/
+
+# PCB / schematic exports (local only)
+/hardware/

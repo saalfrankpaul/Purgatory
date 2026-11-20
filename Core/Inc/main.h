@@ -86,22 +86,33 @@ void audioEngineInit(void);   /* one-time pitch-engine init, before osKernelStar
 /* USER CODE BEGIN Private defines */
 
 /* Pitch engine selection (compile-time). GRANULAR = 2-head granular / WSOLA,
- * PV = phase vocoder (pitchShiftPV.c). */
+ * PV = phase vocoder with oscillator bank (pitchShiftPV.c), HYBRID = STFT
+ * phase vocoder up voice (pitchShiftSTFT.c: natural, stable on chords) + PV
+ * down voice. */
 #define PITCH_ENGINE_GRANULAR 0
 #define PITCH_ENGINE_PV       1
-#define PITCH_ENGINE          PITCH_ENGINE_PV
+#define PITCH_ENGINE_HYBRID   2
+#define PITCH_ENGINE          PITCH_ENGINE_HYBRID
+
+/* Which engine renders which voice */
+#define PE_GRAIN_DOWN  (PITCH_ENGINE == PITCH_ENGINE_GRANULAR)
+#define PE_GRAIN_UP    (PITCH_ENGINE == PITCH_ENGINE_GRANULAR)
+#define PE_STFT_UP     (PITCH_ENGINE == PITCH_ENGINE_HYBRID)
+#define PE_PV          (PITCH_ENGINE == PITCH_ENGINE_PV || PITCH_ENGINE == PITCH_ENGINE_HYBRID)
+#define PE_PV_UP       (PITCH_ENGINE == PITCH_ENGINE_PV)
 
 #define PITCH_RATIO_DOWN   0.5f           /* one octave down */
 #define PITCH_RATIO_UP     2.0f           /* one octave up   */
 
-/* Makeup gain on the wet voices only (not dry). Granular voices come out
- * window-attenuated (~0.5-0.7x) -> 2x. The phase vocoder scales its oscillators
- * to unity itself and has its own per-voice gain + soft clipper -> 1x. */
-#if PITCH_ENGINE == PITCH_ENGINE_PV
-#define PITCH_MIX_MAKEUP   1.0f
-#else
-#define PITCH_MIX_MAKEUP   2.0f
-#endif
+/* Makeup gain on the wet voices only (not dry), per voice. Granular voices come
+ * out window-attenuated (~0.5-0.7x) -> 2x. The phase vocoder scales its
+ * oscillators to unity itself and has its own per-voice gain + soft clipper -> 1x;
+ * in the hybrid 2x as well (H1 reamp: PV down ~5 dB under the granular up voice,
+ * "way too quiet"). Applied after the PV soft clipper -> level, not drive. */
+#define PITCH_MAKEUP_DOWN  ((PE_GRAIN_DOWN || PITCH_ENGINE == PITCH_ENGINE_HYBRID) ? 2.0f : 1.0f)
+/* STFT up voice comes out at ~input level; 1.25x (+2 dB) keeps the up / down
+ * balance of the granular-up hybrid (granular up ended up ~+2 dB over dry). */
+#define PITCH_MAKEUP_UP    (PE_GRAIN_UP ? 2.0f : (PE_STFT_UP ? 1.25f : 1.0f))
 
 /* USER CODE END Private defines */
 

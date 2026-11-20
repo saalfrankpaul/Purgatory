@@ -10,7 +10,7 @@
 
 #include "main.h"
 
-#if PITCH_ENGINE == PITCH_ENGINE_PV
+#if PE_PV
 
 #include <math.h>
 #include <string.h>
@@ -59,6 +59,14 @@
 #define PV_HR_YOUNG_RATIO 0.5f     /* young gate: no split below this long-window / lobe amplitude ratio */
 #define PV_HR_MOVE_LO     1.1f       /* transition gate, band 0: peak new, rising or falling by more than this per refresh */
 #define PV_HR_MOVE_HI     1.2f       /* transition gate, band 1: peak new or rising by more than this */
+/* Motion gate: a strong long-window peak that moved in frequency since the last
+ * refresh = bend / vibrato / slide. The ~300 ms window then still holds the old
+ * pitch, its split / injection would add a partial at a stale or averaged pitch
+ * next to the moving one (bursts, DI_BENDS reamp). -> the whole band neither
+ * splits nor injects for PV_HR_MOTION_HOLD refreshes. */
+#define PV_HR_MOTION_BINS 0.2f       /* frequency change per refresh (long-window bins) that counts as motion */
+#define PV_HR_MOTION_REL  0.25f      /* only peaks above this x the band's strongest one decide */
+#define PV_HR_MOTION_HOLD 8          /* refreshes (~340 ms, > the window) the band stays gated after motion */
 #define PV_INJECT_LIMIT   1.5f       /* injected peak <= this x the local 4096 magnitude */
 #define PV_STOP_RATIO     0.25f      /* stop state: strongest bin below this x its peak hold (-12 dB) */
 #define PV_STOP_HOLD_DECAY 0.982f    /* per hop: ~150 ms peak hold */
@@ -72,12 +80,22 @@
 #define PV_TRK_KILL      (PV_TRK_MISS + 12)   /* processed hops without a match -> free the slot (amplitude is ~off by then) */
 
 /* Oscillator bank in the ISR (7.5b). */
-#define PV_OSC_MAX        32                  /* oscillators the ISR runs (the loudest tracks) - hard cap on ISR load */
+#define PV_OSC_MAX        64                  /* oscillators the ISR runs (the loudest tracks) - hard cap on ISR load.
+                                               * = PV_MAX_TRK: every track keeps its oscillator. With 32, bends (new tracks
+                                               * while the old ones fade) overflowed the shortlist: a dropped track stops dead,
+                                               * a re-entering one restarts at full level with a wound-forward phase -> clicks
+                                               * (DI_BENDS reamp, 3/s). The hybrid ISR (down voice only) has the headroom. */
 #define PV_RENDER_MAX     16                  /* max samples per pv_render() call (I2S block) */
 #define PV_SIN_N         2048                 /* sine LUT size (power of two). Bigger = less interpolation distortion, more DTCM. */
 #define PV_AMP_SCALE     (4.0f / (float) PV_ANA)   /* analysis magnitude (~A*PV_ANA/4, lobe-corrected) -> oscillator amplitude A */
 #define PV_OSC_NYQ       3.04f                /* upper frequency (rad/sample); a partial shifted past this is muted for that voice (alias guard) */
-#define PV_AMP_K         0.1f                 /* per-sample one-pole amplitude ramp (~1 ms) */
+#define PV_AMP_K         0.1f                 /* per-sample one-pole amplitude ramp (~1 ms): within PV_AMP_FAST_HOPS of an attack */
+/* Outside attacks every amplitude move is slow: partials born / dying mid-chord
+ * (and short-lived junk tracks) fade instead of switching (crackle in chords and
+ * power chords, DI_short reamps H1/H5 vs the Pitch Fork), level updates per hop
+ * no longer step. */
+#define PV_AMP_K_SLOW    0.004f               /* ~5 ms time constant */
+#define PV_AMP_FAST_HOPS 24                   /* fast ramp for the first ~64 ms of a track born at an attack (attack detector, PV_AC_ONSET_*) */
 
 #define PV_BIRTH_PHASE   1        /* new oscillators start at the partial's measured phase (0: phase 0), 7.5 */
 
@@ -86,6 +104,12 @@
 #define PV_AC_G_MIN      1.15f    /* hop-to-hop magnitude ratio below which a new partial is not treated as window-filling */
 #define PV_AC_MAX        10.0f    /* maximum boost (+20 dB) */
 #define PV_AC_X_END      0.9f     /* stop compensating at ~90 % window fill */
+/* Onset gate: only tracks born shortly after a real attack (strongest bin up by
+ * PV_AC_ONSET_RISE within PV_AC_ONSET_LAG hops) get the boost. Partials re-born
+ * mid-note (bends, vibrato) are no attack and would burst by up to +20 dB. */
+#define PV_AC_ONSET_RISE 1.4f     /* +3 dB */
+#define PV_AC_ONSET_LAG  4        /* hops (~11 ms) */
+#define PV_AC_ONSET_HOPS 32       /* births up to ~85 ms after the onset count as attack */
 
 /* ---- output ---- */
 #define PV_OUT_GAIN      1.0f                 /* master gain, both voices (gain staging: section 9) */
@@ -93,7 +117,7 @@
 #define PV_GAIN_UP       1.0f
 
 /* Per-partial "formant" EQ (7.5c); control points in pv_init. */
-#define PV_EQ            1
+#define PV_EQ            0
 #define PV_EQ_N          32                   /* LUT points (log-frequency) */
 #define PV_EQ_FLO_HZ     25.0f
 #define PV_EQ_FHI_HZ     12000.0f
@@ -146,6 +170,7 @@ typedef struct {
 	uint32_t injected;    /* long-window peaks added without a 4096 peak, since boot */
 	uint32_t hrYoung;     /* lobes not split because the note is too new for the long window, since boot */
 	uint32_t hrMoving;    /* lobes not split because a long-window peak in it is in transition, since boot */
+	uint32_t hrMotion;    /* band refreshes gated by the motion gate (bend / vibrato / slide), since boot */
 	uint32_t stopped;     /* 1 = in the "note stopping" state (no split / injection) */
 	uint32_t peaks;       /* peaks found in the last hop */
 	uint32_t peaksCapped; /* peaks in the last hop beyond the PV_MAX_TRK list (the highest ones are lost) */
@@ -186,7 +211,9 @@ typedef struct {
 	float   oFrDn, oFrUp;   /* phase increment/sample = freq*ratio (0 = past Nyquist -> muted) */
 	float   oAmDn, oAmUp;   /* current amplitude (output scale), ramped toward target each hop */
 	float   oTgDn, oTgUp;   /* target amplitude */
+	float   oK;             /* amplitude ramp coefficient per sample (PV_AMP_K while it is a fresh attack partial, PV_AMP_K_SLOW otherwise) */
 	uint8_t active;
+	uint8_t onsetBorn; /* born within PV_AC_ONSET_HOPS of an attack: fast ramp for its first PV_AMP_FAST_HOPS */
 	uint8_t miss;      /* hops since the last match */
 	uint8_t age;       /* hops since birth (for the wider young-track tolerance), saturates at 255 */
 #if PV_ATTACK_COMP
@@ -359,6 +386,13 @@ static uint8_t  pvHrUsed[PV_HR_MAXP];           /* consumed by a split / claimed
 static uint8_t  pvHrMove[PV_HR_MAXP];           /* in transition (new / rising / falling): don't split, don't inject */
 static int      pvHrPrevN;                      /* the previous refresh's list, for the transition test */
 static float    pvHrPrevFreq[PV_HR_MAXP], pvHrPrevAmp[PV_HR_MAXP];
+static uint8_t  pvHrMotionHold[PV_HR_BANDS];    /* refreshes left in the motion gate, per band */
+#endif
+/* attack detector (onset gate of the attack compensation + the motion gate) */
+static float    pvFmxHist[PV_AC_ONSET_LAG];     /* strongest-bin magnitude of the last hops */
+static uint8_t  pvFmxPos;
+static uint16_t pvOnsetAge = 0xFFFF;            /* hops since the last attack */
+#if PV_HIRES_SPLIT
 static uint8_t  pvHrPrevBand[PV_HR_MAXP];
 static float    pvHrAmpScale;                   /* 2 / sum(window): long-window magnitude -> amplitude */
 static float    pvHrMaxRad;                     /* top of band 1 (rad/sample) */
@@ -451,7 +485,8 @@ static void pv_hr_refresh(void) {
 			mag[k] = sqrtf(re*re + im*im);
 			if (mag[k] > mx) mx = mag[k];
 		}
-		int nb = 0;
+		int nb = 0, motion = 0;
+		const int nStart = n;                          /* this band's first entry */
 		for (int k = kmin; k <= kmax && nb < PV_HR_PEAKS; k++) {
 			float m = mag[k];
 			if (!(m > PV_HR_REL * mx && m > mag[k-1] && m >= mag[k+1] && m > mag[k-2] && m >= mag[k+2])) continue;
@@ -465,10 +500,16 @@ static void pv_hr_refresh(void) {
 			/* transition test against the previous refresh's peaks of this band */
 			{
 				const float tol = 1.5f * binRad;
-				float pa = -1.0f;
+				float pa = -1.0f, pf = 0.0f;
 				for (int j = 0; j < pvHrPrevN; j++)
 					if (pvHrPrevBand[j] == (uint8_t) b && fabsf(pvHrPrevFreq[j] - pvHrFreq[n]) < tol && pvHrPrevAmp[j] > pa)
-						pa = pvHrPrevAmp[j];
+						{ pa = pvHrPrevAmp[j]; pf = pvHrPrevFreq[j]; }
+				/* motion gate: a strong peak whose frequency moved (or a strong
+				 * peak that moved out of the match tolerance altogether) */
+				if (m > PV_HR_MOTION_REL * mx
+				 && (pa <= 0.0f ? (pvHrPrevN > 0 && pvOnsetAge > PV_AC_ONSET_HOPS)   /* new without an attack = moved away */
+				                : fabsf(pvHrFreq[n] - pf) > PV_HR_MOTION_BINS * binRad))
+					motion = 1;
 				uint8_t mv;
 				if (pa <= 0.0f)  mv = 1;                                   /* new */
 				else if (b == 0) mv = (a > PV_HR_MOVE_LO * pa || a * PV_HR_MOVE_LO < pa) ? 1 : 0;
@@ -476,6 +517,12 @@ static void pv_hr_refresh(void) {
 				pvHrMove[n] = mv;
 			}
 			n++; nb++;
+		}
+		if (motion) pvHrMotionHold[b] = PV_HR_MOTION_HOLD;
+		else if (pvHrMotionHold[b] > 0) pvHrMotionHold[b]--;
+		if (pvHrMotionHold[b] > 0) {                   /* band gated: no split, no injection */
+			for (int i = nStart; i < n; i++) pvHrMove[i] = 1;
+			pvDiag.hrMotion++;
 		}
 		if (b == 0) nb0 = n;
 	}
@@ -621,11 +668,11 @@ void pv_write(float in) {
 /* One voice of one oscillator over a block of ns samples: amplitude one-pole
  * toward the target, phase advance + wrap to [0, 2pi), sine from the LUT, added
  * into out[]. State in registers for the whole block. */
-__attribute__((always_inline)) static inline void pv_voice_block(float *pPh, float *pAm, float tg, float fr,
+__attribute__((always_inline)) static inline void pv_voice_block(float *pPh, float *pAm, float tg, float fr, float kAm,
                                                                  float *out, int ns) {
 	float ph = *pPh, am = *pAm;
 	for (int s = 0; s < ns; s++) {
-		am += (tg - am) * PV_AMP_K;
+		am += (tg - am) * kAm;
 		ph += fr;
 		if (ph >= PV_TWO_PI) ph -= PV_TWO_PI;
 		out[s] += am * pv_sin_lut(ph);
@@ -648,9 +695,9 @@ void pv_render(float *dn, float *up, int ns) {
 			PvTrack *tr = &pvTrk[pvOscList[i]];
 			if (!tr->active) continue;                     /* stale list entry */
 			if (tr->oFrDn > 0.0f || tr->oAmDn > 1e-7f)     /* else muted for this voice */
-				pv_voice_block(&tr->oPhDn, &tr->oAmDn, tr->oTgDn, tr->oFrDn, sd, ns);
+				pv_voice_block(&tr->oPhDn, &tr->oAmDn, tr->oTgDn, tr->oFrDn, tr->oK, sd, ns);
 			if (tr->oFrUp > 0.0f || tr->oAmUp > 1e-7f)
-				pv_voice_block(&tr->oPhUp, &tr->oAmUp, tr->oTgUp, tr->oFrUp, su, ns);
+				pv_voice_block(&tr->oPhUp, &tr->oAmUp, tr->oTgUp, tr->oFrUp, tr->oK, su, ns);
 		}
 	}
 	for (int s = 0; s < ns; s++) {
@@ -734,6 +781,16 @@ static void pv_process_hop(uint32_t endSample, int resync) {
 		float m2 = re*re + im*im;
 		pvMag2[k] = m2;
 		if (m2 > maxMag2) maxMag2 = m2;
+	}
+
+	/* attack detector: strongest bin up by PV_AC_ONSET_RISE within
+	 * PV_AC_ONSET_LAG hops, clear of the absolute floor (not noise) */
+	{
+		float fmx = sqrtf(maxMag2), old = pvFmxHist[pvFmxPos];
+		pvFmxHist[pvFmxPos] = fmx;
+		if (++pvFmxPos >= PV_AC_ONSET_LAG) pvFmxPos = 0;
+		if (fmx > PV_AC_ONSET_RISE * old && maxMag2 > 16.0f * pvAbsFloorMag2) pvOnsetAge = 0;
+		else if (pvOnsetAge < 0xFFFF) pvOnsetAge++;
 	}
 
 	if (resync) {
@@ -922,9 +979,10 @@ static void pv_process_hop(uint32_t endSample, int resync) {
 			pvTrk[best].oTgDn = pvTrk[best].oTgUp = 0.0f;
 			pvTrk[best].oFrDn = pvTrk[best].oFrUp = 0.0f;
 			pvTrk[best].age   = 0;
+			pvTrk[best].onsetBorn = (pvOnsetAge <= PV_AC_ONSET_HOPS) ? 1 : 0;   /* fast fade-in only for attack partials */
 #if PV_ATTACK_COMP
 			pvTrk[best].acOn  = 0;
-			pvTrk[best].acArm = 1;
+			pvTrk[best].acArm = (pvOnsetAge <= PV_AC_ONSET_HOPS) ? 1 : 0;   /* only partials of a fresh attack */
 			pvTrk[best].acX   = 0.0f;
 #endif
 			pvOscMember[best] = 0;
@@ -959,6 +1017,10 @@ static void pv_process_hop(uint32_t endSample, int resync) {
 	uint32_t nAct = 0;
 	for (int t = 0; t < PV_MAX_TRK; t++) {
 		if (!pvTrk[t].active) continue;
+		/* per track, never switched globally: a global switch made every lagging
+		 * oscillator jump at once when an attack was detected mid-note (clicks
+		 * in fast palm mutes, H6 reamp) */
+		pvTrk[t].oK = (pvTrk[t].onsetBorn && pvTrk[t].age < PV_AMP_FAST_HOPS) ? PV_AMP_K : PV_AMP_K_SLOW;
 		if (pvTrk[t].miss > PV_TRK_MISS) {          /* no more matches -> target 0 (ISR rings it down) */
 			pvTrk[t].oTgDn = pvTrk[t].oTgUp = 0.0f;
 			if (pvTrk[t].miss >= PV_TRK_KILL) { pvTrk[t].active = 0; pvDiag.deaths++; }   /* one-pole is ~off by now */
@@ -969,7 +1031,7 @@ static void pv_process_hop(uint32_t endSample, int resync) {
 		float fdn = pvTrk[t].freq * (float) PITCH_RATIO_DOWN;
 		float fup = pvTrk[t].freq * (float) PITCH_RATIO_UP;
 		pvTrk[t].oFrDn = (fdn > 1e-4f && fdn < PV_OSC_NYQ) ? fdn : 0.0f;
-		pvTrk[t].oFrUp = (fup > 1e-4f && fup < PV_OSC_NYQ) ? fup : 0.0f;
+		pvTrk[t].oFrUp = (PE_PV_UP && fup > 1e-4f && fup < PV_OSC_NYQ) ? fup : 0.0f;   /* hybrid: up voice comes from pitchShiftSTFT.c -> muted here (no oscillator work, shortlist ranks by the down voice) */
 		float tg = pvTrk[t].amp * PV_AMP_SCALE;
 #if PV_ATTACK_COMP
 		if (pvTrk[t].acOn) {
@@ -1059,4 +1121,4 @@ static void pv_process_hop(uint32_t endSample, int resync) {
 	}
 }
 
-#endif /* PITCH_ENGINE == PITCH_ENGINE_PV */
+#endif /* PE_PV */
