@@ -43,7 +43,7 @@
 /* ---- parameters (vocoder ones in decimated samples, fs/4 ~ 12 kHz) ---- */
 #define STFT_DEC      4                    /* decimation factor */
 #define STFT_N        2048                 /* analysis length: 171 ms, 5.9 Hz bins (B3/C4 12.6 Hz apart resolved) */
-#define STFT_M        192                  /* short window part: synthesis support 2M = 32 ms. 128 -> 192 removed the
+#define STFT_M        128                  /* short window part: synthesis support 2M = 32 ms. 128 -> 192 removed the
                                             * "fighting" high notes in chords (A / G of DI_CHORDS); costs ~+10.7 ms
                                             * latency (up voice to 50 %: ~37 ms vs ~27 ms Pitch Fork, F_UP reamp) */
 #define STFT_HOP      32                   /* frame period 2.7 ms (<= M; power of two). 16 overloads the CPU together
@@ -55,6 +55,18 @@
 #define STFT_BINS     (STFT_N / 2 + 1)
 #define STFT_REF      (STFT_N - STFT_M)    /* phase reference = peak of the analysis window */
 #define STFT_FLOOR    2.5e-5f              /* |X|^2 below this is no peak: ~ -100 dB re a full-scale sine (as in the prototype) */
+
+/* Peak / region robustness (second-opinion review, docs/ARCHITECTURE.md 7b).
+ * The analysis window has a wide skirt (energy outside +-6 bins only ~-27 dB):
+ * a weak chord note can drop out of the peak set for a few frames, or a region
+ * boundary can sit on a strong neighbour's skirt. */
+#define STFT_REGION_MIN 1                  /* 1: region boundary at the magnitude minimum between two peaks (0: midpoint) */
+#define STFT_PEAK_HOLD  6                  /* frames (~16 ms): a bin within +-1 of a recent strict peak stays a peak while it
+                                            * is still a bump on the slope (|X|^2 > geometric mean of its neighbours). 0 = off */
+#define STFT_NOISE_FLOOR 1                 /* 1: peak must also exceed the noise level (median of passband bins) x STFT_NOISE_REL */
+#define STFT_NOISE_REL  4.0f               /* amplitude factor (+12 dB) */
+#define STFT_NOISE_K0   8                  /* noise median over bins K0 + i*KS, i < 64 (47 Hz .. ~2.7 kHz at fs/4) */
+#define STFT_NOISE_KS   7
 
 /* decimation / interpolation FIRs (Blackman-windowed sinc, designed in stft_init) */
 #define DEC_TAPS      48                   /* flat to ~2.7 kHz, stop >= ~8.3 kHz (aliases there land beyond the octave's Nyquist) */
@@ -95,8 +107,11 @@ static STFT_DTCM float spec[STFT_N];             /* X, CMSIS packed: [0] = Re X0
 static STFT_DTCM float Y[STFT_N];                /* output spectrum, same packing */
 static float wsT[2 * STFT_M];                    /* synthesis window, last 2M samples (x OLA gain) */
 static float gainT[STFT_BINS];                   /* HP x LP x band limit per output bin */
-static int16_t pkK[STFT_BINS / 2 + 1], pkD[STFT_BINS / 2 + 1];
-static float   pkUr[STFT_BINS / 2 + 1], pkUi[STFT_BINS / 2 + 1];
+static int16_t pkK[STFT_BINS / 2 + 1], pkD[STFT_BINS / 2 + 1], pkB[STFT_BINS / 2 + 1];   /* bin, shift, last bin of its region */
+static float   pkUr[STFT_BINS / 2 + 1], pkUi[STFT_BINS / 2 + 1], pkM[STFT_BINS / 2 + 1];
+#if STFT_PEAK_HOLD
+static uint8_t pkHold[STFT_BINS];                /* frames left in which bin k may be held as a peak */
+#endif
 
 static float decH[DEC_TAPS], decHist[2 * DEC_TAPS];   /* history doubled -> contiguous dot product */
 static int   decPos = 0, decPh = 0;
@@ -135,6 +150,9 @@ typedef struct {
 	uint32_t cycShift;   /* ... region shift (memset + loop) ... */
 	uint32_t cycInv;     /* ... inverse FFT ... */
 	uint32_t cycOla;     /* ... synthesis window + overlap-add */
+	uint32_t held;       /* peaks in the last frame that were kept by STFT_PEAK_HOLD */
+	uint32_t noisePpm;   /* noise level (median passband bin) as |X|, ppm of a full-scale sine's peak bin */
+	uint32_t ghostSkip;  /* output samples a late frame did NOT add (slot already played) */
 } StftDiag;
 volatile StftDiag stftDiag __attribute__((section(".dtcm_bss")));
 
@@ -284,24 +302,79 @@ static void stft_frame(uint32_t t) {
 	arm_rfft_fast_f32(&fftS, fbuf, spec, 0);
 	c1 = DWT->CYCCNT;
 
-	/* 2. peaks: local maxima over +-1 bin (k = 2 .. N/2-2, |X|^2 sliding) */
-	int np = 0;
+	/* 2a. peak floor: absolute, or STFT_NOISE_REL above the noise level (median
+	 * of 64 passband bins, insertion sort) - gates hiss-only frames, and keeps
+	 * skirt ripples of a loud chord from counting as peaks */
+	float floor2 = STFT_FLOOR;
+#if STFT_NOISE_FLOOR
+	{
+		float tmp[64];
+		for (int i = 0; i < 64; i++) tmp[i] = pk_mag2(STFT_NOISE_K0 + i * STFT_NOISE_KS);
+		for (int i = 1; i < 64; i++) {
+			float v = tmp[i]; int j = i - 1;
+			while (j >= 0 && tmp[j] > v) { tmp[j + 1] = tmp[j]; j--; }
+			tmp[j + 1] = v;
+		}
+		stftDiag.noisePpm = (uint32_t) (sqrtf(tmp[32]) / (sqrtf(STFT_FLOOR) * 1.0e5f) * 1.0e6f);
+		float nf = tmp[32] * (STFT_NOISE_REL * STFT_NOISE_REL);
+		if (nf > floor2) floor2 = nf;
+	}
+#endif
+
+	/* 2b. peaks: local maxima over +-1 bin (k = 2 .. N/2-2, |X|^2 sliding).
+	 * STFT_PEAK_HOLD: a bin next to a recent strict peak also counts while it is
+	 * a bump on the slope (mc^2 > mp*mn) - a weak note under a neighbour's skirt
+	 * keeps its own region instead of being merged for a few frames. Held peaks
+	 * never refresh the hold (no self-sustaining skirt peaks); two adjacent peaks
+	 * -> the stronger one stays. */
+	int np = 0, nh = 0;
 	float mp = pk_mag2(1), mc = pk_mag2(2);
 	for (int k = 2; k < STFT_BINS - 2; k++) {
 		float mn = pk_mag2(k + 1);
-		if (mc > mp && mc >= mn && mc > STFT_FLOOR) {
+		uint8_t strict = (mc > mp && mc >= mn && mc > floor2), held = 0;
+#if STFT_PEAK_HOLD
+		if (!strict && mc > floor2 && (pkHold[k - 1] | pkHold[k] | pkHold[k + 1]) && mc * mc > mp * mn) held = 1;
+#endif
+		if (strict || held) {
+			if (np > 0 && pkK[np - 1] == k - 1) {    /* adjacent to the last peak: keep the stronger */
+				if (mc <= fabsf(pkM[np - 1])) goto next;   /* pkM < 0 marks a held peak until the loop ends */
+				np--;
+			}
 			float a = fast_log2(mp + 1e-30f), b = fast_log2(mc), cc = fast_log2(mn + 1e-30f);
 			float den = a - 2.0f * b + cc, dd = (den < -1e-9f) ? 0.5f * (a - cc) / den : 0.0f;
 			if (dd > 0.5f) dd = 0.5f; else if (dd < -0.5f) dd = -0.5f;
 			int tgt = (int) floorf(2.0f * ((float) k + dd) + 0.5f);
 			float inv = 1.0f / sqrtf(mc);
-			pkK[np] = (int16_t) k;  pkD[np] = (int16_t) (tgt - k);
+			pkK[np] = (int16_t) k;  pkD[np] = (int16_t) (tgt - k);  pkM[np] = held ? -mc : mc;
 			pkUr[np] = spec[2 * k] * inv;  pkUi[np] = spec[2 * k + 1] * inv;
 			np++;
 		}
+next:
 		mp = mc;  mc = mn;
 	}
+	for (int i = 0; i < np; i++) if (pkM[i] < 0.0f) { pkM[i] = -pkM[i]; nh++; }
+#if STFT_PEAK_HOLD
+	for (int k = 0; k < STFT_BINS; k++) if (pkHold[k]) pkHold[k]--;
+	for (int i = 0; i < np; i++) {               /* only strict peaks (re)arm the hold */
+		int k = pkK[i];
+		float l = pk_mag2(k - 1), r = pk_mag2(k + 1);
+		if (pkM[i] > l && pkM[i] >= r) pkHold[k] = STFT_PEAK_HOLD;
+	}
+#endif
+
+	/* 2c. region boundaries: last bin of peak i's region */
+	for (int i = 0; i < np - 1; i++) {
+#if STFT_REGION_MIN
+		int b = pkK[i]; float bm = 3.4e38f;
+		for (int k = pkK[i] + 1; k < pkK[i + 1]; k++) { float m = pk_mag2(k); if (m < bm) { bm = m; b = k; } }
+		pkB[i] = (int16_t) b;                    /* the minimum bin itself goes to the lower peak */
+#else
+		pkB[i] = (int16_t) ((pkK[i] + pkK[i + 1]) / 2);
+#endif
+	}
+	if (np > 0) pkB[np - 1] = (int16_t) STFT_BINS;
 	stftDiag.peaks = (uint32_t) np;
+	stftDiag.held  = (uint32_t) nh;
 	c2 = DWT->CYCCNT;
 
 	/* 3. move each region, gain at the target bin: Y[k + d] += X[k] u_p g[k + d]
@@ -310,7 +383,7 @@ static void stft_frame(uint32_t t) {
 	if (np > 0) {
 		int i = 0;
 		for (int k = 1; k < STFT_BINS - 1; k++) {
-			while (i < np - 1 && 2 * k > pkK[i] + pkK[i + 1]) i++;   /* past the midpoint -> next peak */
+			while (i < np - 1 && k > pkB[i]) i++;    /* past this region's last bin -> next peak */
 			int kp = k + pkD[i];
 			if (kp <= 0 || kp >= STFT_BINS) continue;
 			float gk = gainT[kp];
@@ -327,9 +400,17 @@ static void stft_frame(uint32_t t) {
 	/* 4. synthesis window on the last 2M frame samples j = N-2M+n: rotated
 	 * i = j - REF + N = N-M+n (n < M), j - REF = n-M (n >= M); overlap-add */
 	const uint32_t o0 = t0 + (uint32_t) (STFT_N - 2 * STFT_M), om = STFT_ORING - 1;
-	for (int n = 0; n < STFT_M; n++)
+	/* Ghost guard: the ISR reads (and clears) slot s when it writes decimated
+	 * sample s + STFT_DELAY. A late frame must not add into slots already played:
+	 * the content would stay in the ring and play one lap (STFT_ORING) later.
+	 * One sample of margin for an ISR that runs during this loop. */
+	int n0 = (int32_t) (stftW + 1u - (uint32_t) STFT_DELAY - o0);
+	if (n0 < 0) n0 = 0;
+	if (n0 > 2 * STFT_M) n0 = 2 * STFT_M;
+	stftDiag.ghostSkip += (uint32_t) n0;
+	for (int n = n0; n < STFT_M; n++)
 		stftOut[(o0 + (uint32_t) n) & om] += fbuf[STFT_N - STFT_M + n] * wsT[n];
-	for (int n = STFT_M; n < 2 * STFT_M; n++)
+	for (int n = (n0 > STFT_M) ? n0 : STFT_M; n < 2 * STFT_M; n++)
 		stftOut[(o0 + (uint32_t) n) & om] += fbuf[n - STFT_M] * wsT[n];
 
 	/* profile of this frame (wall-clock cycles incl. ISR preemption) */

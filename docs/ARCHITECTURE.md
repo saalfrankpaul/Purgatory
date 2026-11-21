@@ -808,12 +808,19 @@ For the frame ending at decimated sample t (samples t − N … t − 1):
 1. **Window and rotate.** `x · wa`, rotated by −`STFT_REF` (= N − M, the peak of
    the analysis window) so phases are referenced to the window peak; 2048-point
    `arm_rfft_fast_f32`.
-2. **Peaks.** Local maxima of |X|² over ±1 bin above `STFT_FLOOR`. Sub-bin offset
+2. **Peaks.** Local maxima of |X|² over ±1 bin above the floor: `STFT_FLOOR`, or
+   (`STFT_NOISE_FLOOR`) the noise level × `STFT_NOISE_REL`² if higher. The noise
+   level is the median of 64 passband bins (47 Hz … 2.7 kHz). `STFT_PEAK_HOLD`: a
+   bin within ±1 of a strict peak of the last 6 frames also counts while it is
+   still a bump on the slope (|X|² > the geometric mean of its neighbours). A weak
+   note under a neighbour's skirt keeps its own region for a few frames. Held peaks
+   never re-arm the hold, and of two adjacent peaks the stronger stays. Sub-bin offset
    d from a parabola through the log2 magnitudes (`fast_log2`; it only decides the
    rounding), target bin `round(2·(k + d))`, shift `D = target − k`, and the
    peak's unit phasor `u = X[k]/|X[k]|`.
-3. **Regions.** Every bin belongs to its nearest peak (boundary at the midpoint
-   between neighbouring peaks) and moves by that peak's D:
+3. **Regions.** Every bin belongs to a peak and moves by that peak's D. The boundary
+   is at the magnitude minimum between neighbouring peaks (`STFT_REGION_MIN`; 0 =
+   the midpoint):
    `Y[k + D] += X[k] · u · gainT[k + D]`.
    For an exact octave a partial's output phase is twice its input phase.
    Multiplying by `u` adds the peak's phase once, so the peak bin gets 2φ while
@@ -860,6 +867,12 @@ would give ~26 ms.
   checked offline) — M 128 with F 192 and F 256 jumped like M 128. So the
   stabiliser is the synthesis length / overlap, and the extra ~11 ms of M 192
   is the price.
+* **Region robustness (hardware, kept).** These came from the second-opinion
+  review: the magnitude-minimum boundaries, the peak hold, and the noise-adaptive
+  floor (each with its own switch). Paul heard no change on the remaining chord
+  artefact. That artefact turned out to sit on the *harmonics of the low chord
+  notes* (it is audible on an A power chord alone), not on weak high notes. Kept
+  because it is cheaper on edge cases and gates hiss-only frames.
 * **Tried offline, not adopted** (no consistent improvement on the chord DI):
   target hysteresis between frames, regions for weak peaks only, minimum region
   widths, N 4096, a steeper decimator, per-bin instead of identity locking.
@@ -884,6 +897,9 @@ In DTCM like `pvDiag`, so the debugger sees current values.
 | `peaks` | peaks in the last frame | ~10 sustained, hundreds at attacks |
 | `cycLast`, `cycMax` | last / worst frame, wall-clock cycles incl. ISR preemption | < HOP · 4 · 10 000 = 1.28 M at hop 32 |
 | `cycFwd`, `cycPeak`, `cycShift`, `cycInv`, `cycOla` | last frame by stage: window + FFT / peaks / region shift / inverse FFT / OLA | ~126 k / 60–80 k / 80 k / 138 k / 6 k |
+| `held` | peaks in the last frame that were kept by `STFT_PEAK_HOLD` | > 0 on chords |
+| `noisePpm` | noise level (median passband bin), ppm of a full-scale sine's peak bin | for tuning `STFT_NOISE_REL` |
+| `ghostSkip` | output samples a late frame did not add (slot already played) | 0 |
 
 ### 7b.8 Concurrency and memory
 
@@ -891,7 +907,7 @@ In DTCM like `pvDiag`, so the debugger sees current values.
 |---|---|---|---|
 | `stftIn` | ISR | task | the task only reads frames whose hop `stftHopReady` already counted; `__DMB()` before `stftHopReady++` |
 | `stftW`, `stftHopReady` | ISR | ISR; task | `uint32` aligned = atomic |
-| `stftOut` | task (adds), ISR (reads + zeroes) | both | the task adds only to slots ≥ `STFT_SLACK` ahead of the ISR's read position; a violation is counted (`late`), not prevented |
+| `stftOut` | task (adds), ISR (reads + zeroes) | both | the task adds only to slots ≥ `STFT_SLACK` ahead of the ISR's read position. A late frame is counted (`late`), and the *ghost guard* skips the slots already played (`ghostSkip`). Otherwise their content would stay in the ring and play one lap (`STFT_ORING`, ~85 ms) later |
 | `stftHopDone`, `spec`, `Y`, `fbuf` | task | task | task-only |
 | `stftWoken` | ISR | ISR | taken + cleared each block |
 
