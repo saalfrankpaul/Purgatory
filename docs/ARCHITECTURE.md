@@ -561,8 +561,8 @@ transformed (`arm_rfft_fast_f32`, `PV_ANA`). Then:
    mutes. Per-track fixes both (chord re-amps against the reference octaver).
 6. **Shortlist** `pvOscList`: the ≤ `PV_OSC_MAX` tracks with the highest
    `max(oTg*, oAm*)`; last hop's members get ×1.6 (hysteresis); a track re-entering
-   the list has its phase advanced over the hops it sat out. `memcpy`, `__DMB()`,
-   then `pvOscN`.
+   the list has its phase advanced over the hops it sat out. List and `pvOscN`
+   are published together inside `taskENTER_CRITICAL()` (§7.7).
 
 The task only writes `oFr*`, `oTg*`, `active`, `pvOscList`/`pvOscN`, and (at
 birth, before `active`, or on list re-entry) `oPh*`/`oAm*`.
@@ -684,7 +684,7 @@ hops (~2.7 s).
 | `pvTrk[].active` | task | ISR | birth writes `oPh*`/`oAm*` into an inactive slot, `__DMB()`, then `active` |
 | `pvTrk[].oFr*`, `.oTg*` | task (per hop) | ISR | aligned `float` = atomic; a one-sample blend at the hop boundary is inaudible |
 | `pvTrk[].oPh*`, `.oAm*` | ISR | ISR; task (birth, list re-entry) | the task only writes them for a track it is adding, before publishing |
-| `pvOscList[]`, `pvOscN` | task | ISR | `memcpy`, `__DMB()`, then `pvOscN`; ISR reads `pvOscN`, `__DMB()`, then the list |
+| `pvOscList[]`, `pvOscN` | task | ISR | `memcpy` + `pvOscN` inside `taskENTER_CRITICAL()` (masks the I2S ISR, which sits at the syscall ceiling; ~100 cycles); ISR reads `pvOscN`, `__DMB()`, then the list. Before, the list was copied in place with only a barrier before the count: an ISR landing mid-copy read the old count with a half-new list — a track rendered twice (phase jump, click) or skipped. Found in an independent code review. |
 | `pvDiag` | task and ISR (different fields; clipper / I/O fields reset by the task) | debugger | benign: statistics only |
 | `pvWoken` | ISR | ISR | taken + cleared each block |
 
@@ -852,6 +852,14 @@ would give ~26 ms.
   real lever; at M 192, hop 32 is enough. 16 overloads the CPU next to the PV
   voice (`pvDiag.lagMax` 5, skips); 32 fits.
 * **Slack.** 24 vs 64 in a blind A/B: no audible gain → 24.
+* **Analysis edge vs synthesis length (hardware, refuted).** M sets both the
+  synthesis support (2M) and the falling edge of the analysis window, whose
+  leakage skirt is ~7 dB wider at M 128 (12 bins out). Hypothesis: the skirt
+  causes the jumping. Test: the falling edge as its own length F (`wa` falls
+  over F, `wsT = Hann(2M)/wa`, reference at N − F; exact reconstruction
+  checked offline) — M 128 with F 192 and F 256 jumped like M 128. So the
+  stabiliser is the synthesis length / overlap, and the extra ~11 ms of M 192
+  is the price.
 * **Tried offline, not adopted** (no consistent improvement on the chord DI):
   target hysteresis between frames, regions for weak peaks only, minimum region
   widths, N 4096, a steeper decimator, per-bin instead of identity locking.

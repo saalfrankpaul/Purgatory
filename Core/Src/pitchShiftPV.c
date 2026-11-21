@@ -1097,9 +1097,14 @@ static void pv_process_hop(uint32_t endSample, int resync) {
 			if (nowIn[t]) pvTrkHop[t] = pvHopDone;      /* phase counts as current for this hop */
 			pvOscMember[t] = nowIn[t];
 		}
+		/* Publish list + count as one unit: the ISR preempting the copy would
+		 * otherwise read the old count with a half-new list (a track rendered
+		 * twice -> phase jump / click, or skipped). The I2S ISR sits at the
+		 * syscall ceiling, so the critical section masks it (~100 cycles). */
+		taskENTER_CRITICAL();
 		memcpy((void *) pvOscList, lTrk, (size_t) n);
-		__DMB();                                        /* list visible before pvOscN rises */
 		pvOscN = (uint8_t) n;
+		taskEXIT_CRITICAL();
 		pvDiag.oscN = (uint32_t) n;
 	}
 
