@@ -79,7 +79,7 @@ drop tunings are unaffected.
                          │
                          └─► stft_process (ISR, per sample): FIR ↓4 ─► stftIn ···► stftTask (prio 17, every 32·4 samples):
                                                                                     2048 FFT at fs/4, region shift ×2,
-                               upOut ◄─ FIR ↑4 ◄─ stftOut (read 2M + slack late) ◄── inverse FFT, overlap-add
+                               upOut ◄─ FIR ↑4 ◄─ outLo + outHi (each 2M + slack late) ◄── 2 inverse FFTs, overlap-add
 
  I2S out ◄── limiter( leftIn·2·dryS + downOut·downS·PITCH_MAKEUP_DOWN + upOut·upS·PITCH_MAKEUP_UP )
 ```
@@ -100,8 +100,13 @@ Full description: [`docs/ARCHITECTURE.md` §7b](docs/ARCHITECTURE.md#7b-stft-up-
   a quarter of the work), the ISR interpolates back (160-tap polyphase FIR).
 * **Asymmetric window** (`STFT_N` 2048 = 171 ms, 5.9 Hz bins): a long rising part
   for frequency resolution (B3 / C4, 12.6 Hz apart, are resolved), a short falling
-  part of `STFT_M` samples. Synthesis covers only the last 2·M samples, so the
-  output delay is 2·M + slack (34 ms), not half the window.
+  part of `STFT_F` samples. Synthesis covers only the last 2·M samples, so the
+  output delay is 2·M + slack, not half the window.
+* **Two speeds.** Partials whose octave lies below 800 Hz are synthesised with
+  M 192 (32 ms, clean on chords), the rest with M 96 (16 ms, fast attack): the
+  treble of an attack arrives ~16 ms before the low part.
+* **Phase smoothing per peak** against the exaggerated beating of coinciding
+  harmonics (power / octave chords).
 * **Per frame** (`stftTask`, every `STFT_HOP` = 32 decimated samples ≈ 2.7 ms):
   forward FFT → peaks (local maxima) → every bin joins the region of its nearest
   peak and the region moves by round(2·peak) − peak bins → new phase = the
@@ -163,14 +168,16 @@ the ~0.6 ms converter path):
 
 | | 50 % | 80 % |
 |---|---|---|
-| **Hybrid up** (STFT) | **37 ms** | **40 ms** |
+| **Hybrid up** (STFT, two speeds) | **~25 ms** (21–35 ms by note) | **~37 ms** (25–43 ms) |
 | **Hybrid down** (PV) | **30 ms** | **43 ms** |
 | reference octaver, up | 27 ms | 37 ms |
 | reference octaver, down | 30 ms | 36 ms |
 
-* **STFT up**: a fixed delay, the same on every note: 2·`STFT_M` + `STFT_SLACK`
-  decimated samples (34 ms) + the two FIRs (~2 ms) + I/O. `STFT_M` 128 would give
-  ~26 ms, but 192 is what keeps the high notes of chords from "fighting".
+* **STFT up**: per band 2·M + `STFT_SLACK` decimated samples + the minimum-phase
+  FIRs (~0.4 ms) + I/O: ~19.4 ms for the treble (M 96), ~35.4 ms for the octave
+  below 800 Hz (M 192). Low notes, whose octave lies mostly below 800 Hz, reach
+  half level later (B1 35 ms) than higher ones (C#3 21 ms). Before the two
+  speeds: 37 ms on every note.
 * **PV down**: no synthesis-side delay; the attack is set by the 4096 window
   filling with the new note, shortened by attack compensation.
 * **Granular**: per voice ≈ `(GRAIN_BASE + GRAIN_SIZE / 2) / fs`, roughly
@@ -200,7 +207,10 @@ top of `main.c`, `pitchShiftSTFT.c` or `pitchShiftPV.c`.
 
 | Define | Effect |
 |---|---|
-| `STFT_M` | short window part, **192**. Bigger = smoother on chords; each step of 1 adds 2 decimated samples (~0.17 ms) of delay (128 → 192: +10.7 ms). |
+| `STFT_M_LO` / `STFT_M_HI` | synthesis length of the low / high band, **192 / 96**. Bigger = cleaner (less energy between the harmonics), each step of 1 adds 2 decimated samples (~0.17 ms) to that band. Steps of 16; `M_HI` ≤ F ≤ 2·`M_HI` and `M_LO` ≤ F ≤ 2·`M_LO`. |
+| `STFT_F` | falling edge of the analysis window, **192** (usually = `M_LO`). |
+| `STFT_XOVER_HZ` | octave frequency of the split, **800**. Lower = faster low notes, more fuzz. |
+| `STFT_PHASE_SMOOTH` | per-peak phase smoothing, **1** (κ 0.15, β 0.2). |
 | `STFT_HOP` | frame period, **32** (2.7 ms). Power of two, ≤ M, 2·M a multiple of it (compile-time check). 16 overloads the CPU next to the PV down voice. |
 | `STFT_SLACK` | output delay beyond 2·M = time the task has to finish a frame (24 = 2 ms). |
 | `UP_HP_HZ` / `UP_HP_ORDER` | high-pass on the octave (output frequency): 100 Hz, 2nd order. Order 0 = off. |
@@ -240,8 +250,10 @@ top of `main.c`, `pitchShiftSTFT.c` or `pitchShiftPV.c`.
 
 * **Close intervals on the up octave** — add2 / maj7 chords (a whole or half step
   apart) beat audibly an octave up; the reference octaver does the same.
-* **Up-voice delay** — ~37 ms to half level, ~10 ms more than the reference
-  octaver; the price of `STFT_M` 192 (see [Latency](#latency)).
+* **Up-voice delay** — ~25 ms to half level on average; low notes ~35 ms
+  (their octave lies mostly in the slow, clean band; see [Latency](#latency)).
+* **Up voice on power / octave chords** — coinciding harmonics beat; the
+  smoothing brought it close to, not down to, the reference octaver.
 * **Up-voice band** — ends at ~5.5 kHz (quarter-rate vocoder). Its octave of
   input hiss sits at ~−85 dBFS in silence (`STFT_FLOOR` can gate it).
 * **Polyphony (granular engine)** — a single time-shift cannot phase-align

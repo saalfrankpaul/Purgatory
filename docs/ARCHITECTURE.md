@@ -748,6 +748,10 @@ down without losing frequency resolution:
   half of a short Hann over M; the synthesis window is non-zero only on the last
   2M samples, chosen so that analysis × synthesis = Hann(2M) there. Frequency
   resolution comes from the long part, the output delay only from 2M.
+* **Two speeds.** One analysis per frame, two syntheses: the regions of partials
+  whose octave lies below `STFT_XOVER_HZ` (800 Hz) use a long synthesis (2·192:
+  clean on chords), the rest a short one (2·96: fast attack). Each band has its
+  own delay, so the treble of an attack arrives ~16 ms before the low part.
 * **Quarter rate.** The up voice is low-passed at ~5.5 kHz anyway, so input above
   ~2.75 kHz cannot contribute. The ISR decimates by 4, the vocoder runs at
   fs/4 ≈ 12 kHz — a 2048-point FFT there has the bins and window length of 8192
@@ -766,14 +770,20 @@ Vocoder lengths are in decimated samples (fs/4 ≈ 11 998 Hz).
 |---|---|---|
 | `STFT_DEC` | 4 | decimation / interpolation factor |
 | `STFT_N` | **2048** (171 ms, 5.9 Hz bins) | analysis length. B3 / C4 (12.6 Hz apart) are resolved. 4096 would double the CPU and the flash tables for no audible gain in the prototype. |
-| `STFT_M` | **192** | short window part; synthesis support 2M = 32 ms. 128 → 192 removed the "fighting" high notes in chords, for +10.7 ms. |
-| `STFT_HOP` | **32** (2.7 ms) | frame period; power of two, ≤ M, and 2M a multiple of it (`#error` otherwise: the synthesis windows only sum flat then). 16 overloads the CPU next to the PV down voice. |
-| `STFT_SLACK` | 24 (2 ms) | output delay beyond 2M = the time `stftTask` has to finish a frame. 64 was compared blind: no better. |
-| `STFT_DELAY` | 2M + SLACK = 408 (34 ms) | output read delay |
-| `STFT_RING` / `STFT_ORING` | 4096 / 1024 | input ring (≥ N + slack) / overlap-add ring (> DELAY + HOP) |
+| `STFT_F` | **192** | falling edge of the analysis window (phase reference at its peak, N − F). Each band needs M ≤ F ≤ 2M (`#error`). |
+| `STFT_M_LO` | **192** | low band: synthesis support 2M = 32 ms |
+| `STFT_M_HI` | **96** | high band: 2M = 16 ms. `M_LO` = `M_HI` = `F` = M is the old single-speed engine. |
+| `STFT_XOVER_HZ` | **800** | split by the peak's octave frequency (whole region in one band) |
+| `STFT_HOP` | **32** (2.7 ms) | frame period; power of two, ≤ `M_HI`, and each 2M a multiple of it (`#error` otherwise: the synthesis windows only sum flat then). 16 overloads the CPU next to the PV down voice. |
+| `STFT_SLACK` | 24 (2 ms) | output delay beyond 2M = the time `stftTask` has to finish a frame. 64 was compared blind: no better. 16 caused attack artefacts once the frame got more expensive (§7b.6). |
+| `STFT_DELAY_LO` / `_HI` | 2M + SLACK = 408 / 216 (34.0 / 18.0 ms) | output read delay per band |
+| `STFT_RING` / `STFT_ORING` | 4096 / 1024 | input ring (≥ N + slack) / overlap-add rings, one per band (> `DELAY_LO` + HOP) |
+| `STFT_PHASE_SMOOTH`, `STFT_PS_KAPPA` / `_BETA` | 1, 0.15 / 0.2 | per-peak phase smoothing (§7b.4 step 2c) |
 | `STFT_FLOOR` | 2.5e-5 (\|X\|², ≈ −100 dB re full scale) | peaks below are ignored |
+| `STFT_NOISE_FLOOR`, `STFT_NOISE_REL` | 1, **2.0** | peaks must also exceed the noise median × REL² (+6 dB). 4.0 (+12 dB) made weak high octave partials drop in and out on chords |
 | `DEC_TAPS` / `DEC_FC` | 48 / 5.5 kHz | decimator, Blackman-windowed sinc: flat to ~2.7 kHz; what aliases lands beyond the octave's band |
 | `INT_TAPS` / `INT_FC` | 160 / 5.9 kHz | interpolator (40 taps per phase): flat to ~5 kHz, images of the 4× upsampling ≥ 6.7 kHz suppressed |
+| `STFT_FIR_MINPHASE` | 1 | minimum-phase versions of both FIRs, same magnitude response (designed offline, `testdata/analysis/stft_minphase.py`): group delay 0.49 → 0.15 ms and 1.66 → 0.20 ms |
 | `UP_HP_HZ` / `UP_HP_ORDER` | 100 Hz / 2 | Butterworth high-pass magnitude on the output bins (order 0 = off) |
 | `UP_LP_HZ` / `UP_LP_ORDER` | 5.5 kHz / 2 | Butterworth low-pass magnitude on the output bins |
 | `BAND_TOP_HZ` / `BAND_TAPER_HZ` | 5.5 kHz / 1 kHz | band end: raised-cosine to 0 from 4.5 to 5.5 kHz (Nyquist at the quarter rate is 6 kHz) |
@@ -789,11 +799,11 @@ while the bins are moved: no filter cost at all.
  decimator history; every 4th sample:              ulTaskNotifyTake(pdTRUE, ∞)
    xd = 48-tap FIR                                 while (stftHopDone != stftHopReady):
    stftIn[n & 4095] = xd                             > 1 hop behind: skip to the newest
-   yd = stftOut[(n − DELAY) & 1023]; slot = 0          (stftDiag.skips)
+   yd = outLo[n − DELAY_LO] + outHi[n − DELAY_HI]      (stftDiag.skips)
    every HOP'th: __DMB(), stftHopReady++,            stft_frame(stftHopDone·HOP)
      vTaskNotifyGiveFromISR ──────────────────►      slot already read? → stftDiag.late
  polyphase interpolation of yd (40 taps / phase)     still behind → overload++, vTaskDelay(1)
-   → upOut                                 ◄───────── overlap-add into stftOut
+   → upOut                                 ◄───────── overlap-add into outLo / outHi
 ```
 
 `stftTask` runs one priority above `pvTask`: a frame must land within
@@ -805,7 +815,7 @@ STFT task itself falls behind it yields a tick (`overload`) rather than starve
 
 For the frame ending at decimated sample t (samples t − N … t − 1):
 
-1. **Window and rotate.** `x · wa`, rotated by −`STFT_REF` (= N − M, the peak of
+1. **Window and rotate.** `x · wa`, rotated by −`STFT_REF` (= N − F, the peak of
    the analysis window) so phases are referenced to the window peak; 2048-point
    `arm_rfft_fast_f32`.
 2. **Peaks.** Local maxima of |X|² over ±1 bin above the floor: `STFT_FLOOR`, or
@@ -825,28 +835,42 @@ For the frame ending at decimated sample t (samples t − N … t − 1):
    For an exact octave a partial's output phase is twice its input phase.
    Multiplying by `u` adds the peak's phase once, so the peak bin gets 2φ while
    every other bin of the lobe keeps its phase *relative* to the peak (identity
-   phase locking). No `atan2`, no phase unwrapping, no phase state from frame to
-   frame.
-4. **Inverse FFT, synthesis window, overlap-add.** Only the last 2M samples of the
-   frame are used: `× wsT` (Hann(2M) / `wa`, scaled by HOP / ΣHann(2M)) and added
-   into `stftOut` at t − 2M … t − 1.
+   phase locking). No phase unwrapping.
+   **Phase smoothing** (`STFT_PHASE_SMOOTH`): `u` is replaced by `e^{j(θ − φ)}`.
+   Each peak is matched to the previous frame's within ±1 bin. Its output phase θ
+   advances by twice the smoothed input advance (β = 0.2 per frame) and is pulled
+   toward the exact 2φ (κ = 0.15), so the pitch stays exact. New peaks start at 2φ.
+   Why: two partials 1–3 Hz apart (power and octave chords: coinciding harmonics)
+   are one peak whose phase jitters from frame to frame, and the overlap-add of
+   jittering frames deepened the pair's natural beating (offline up to 2×, the
+   reference octaver stays at the input's). Fast polynomial `atan2` / sin / cos,
+   ~80 cycles per peak.
+4. **Two syntheses.** The region of a peak whose target bin is ≥ the crossover bin
+   goes into `Yhi`, the rest into `Y`. Per band: inverse FFT, the last 2M frame
+   samples `× ws` (Hann(2M) / `wa`, scaled by HOP / ΣHann(2M)), overlap-add into
+   that band's ring at t − 2M … t − 1 (`stft_ola`, with the ghost guard).
 
 ### 7b.5 Latency
 
-The frame ending at t writes output slots t − 2M … t − 1; the ISR reads slot
-n − `STFT_DELAY` when it writes decimated sample n, i.e. the first slot of that
-frame at n = t + `STFT_SLACK`. So the task has `STFT_SLACK` decimated samples
-(2 ms) after the hop boundary; the up voice's delay is fixed:
+The frame ending at t writes each band's slots t − 2M … t − 1; the ISR reads
+slot n − (2M + `STFT_SLACK`) when it writes decimated sample n, i.e. the first
+slot of that frame at n = t + `STFT_SLACK` for both bands. So the task has
+`STFT_SLACK` decimated samples (2 ms) after the hop boundary. Per band:
 
 ```
-2M + SLACK  = 408 / 11 998 Hz   = 34.0 ms
-FIR delays  (23.5 + 79.5) / 48 kHz ≈ 2.1 ms
-I/O blocks + codec             ≈ 1.0 ms
-                               ≈ 37 ms   (measured: 37.1 ms to 50 % on every note)
+                         high band (M 96)        low band (M 192)
+2M + SLACK               216 → 18.0 ms           408 → 34.0 ms
+FIRs (minimum phase)     ≈ 0.4 ms                ≈ 0.4 ms
+I/O blocks + codec       ≈ 1.0 ms                ≈ 1.0 ms
+                         ≈ 19.4 ms               ≈ 35.4 ms
 ```
 
-The reference octaver reaches 50 % after ~27 ms (80 %: 37 vs our 40 ms). M 128
-would give ~26 ms.
+What a note's onset looks like depends on how much of its octave energy lies
+above 800 Hz. Measured (UP-104 re-amp, time to 50 % / 80 % over the loopback):
+B1 35 / 43 ms, C2 29 / 36, E2 27 / 34, F#2 25 / 39, A2 23 / 28, B2 22.5 / 39,
+C#3 21 / 25.5 ms. Before the two speeds: 37 ms on every note (single speed
+M 192); single speed M 128: 24 ms. The reference octaver: ~27 ms to 50 %,
+~37 ms to 80 %.
 
 ### 7b.6 Tuning on hardware
 
@@ -873,6 +897,32 @@ would give ~26 ms.
   artefact. That artefact turned out to sit on the *harmonics of the low chord
   notes* (it is audible on an A power chord alone), not on weak high notes. Kept
   because it is cheaper on edge cases and gates hiss-only frames.
+* **Beating of coinciding harmonics (power / octave chords).** Re-amps of one power
+  chord through both pedals (DI-096, UP-097, PF-098). The jumping sits on partial
+  pairs 1–3 Hz apart; both pedals beat at the input's rate, but ours deepened the
+  beating (octave of 288/290 Hz: 3.6 dB vs the input's 1.8, reference octaver 1.9).
+  A null test (frame model vs pedal) showed it is the algorithm, not the port.
+  Longer M averages more frames: M 128 4.3, M 192 3.2, M 256 2.7 dB (model). That
+  was the real reason M 192 had sounded better than 128. Ruled out: peak flicker,
+  region capture, target-bin flips (fractional placement changed nothing). Fix: the
+  phase smoothing above (M 128 + smoothing: 2.2 dB).
+* **Energy between the harmonics ("harmonics going in and out").** In a spectrogram
+  the pedal showed fuzz between the octave lines that the reference octaver does
+  not have (Paul confirmed that this is what he hears). Energy between the lines
+  relative to on the lines: M 128 −25 dB, M 192 −30 dB, M 256 −32 dB, reference
+  −30.5 dB. Not changed by the smoothing, a skirt taper (at best −1 dB) or the
+  noise floor: it is the short synthesis itself. Hence the **two speeds**
+  (`testdata/analysis/stft_2speed.py`): 192/96 with the split at 800 Hz gave
+  −31.8 dB below 800 Hz at an attack as fast as M 128. Split at 1200 / 2000 Hz
+  lost the latency gain (single low notes carry most of their octave below that).
+* **Slack 16 + minimum-phase FIRs.** −2.5 ms in the emulation. Together with the
+  smoothing and M 128, slack 16 produced attack artefacts on the pedal (palm mutes
+  > 25 c: 35 % instead of 16 %), back to 24 → `late` / `ghostSkip` 0. The FIRs
+  stayed minimum phase.
+* **Two-speed result** (UP-103 / UP-104): fuzz below 800 Hz −31.8 dB, weak-partial
+  dropouts 41 per 4 s (M 128: 58, reference 34), silence −85 dBFS. Open: low notes
+  are slower (B1 35 ms), fuzz above 800 Hz is the highest of all variants
+  (−23.5 dB), palm mutes > 25 c 28.7 % (single speed M 192: 15.6 %).
 * **Tried offline, not adopted** (no consistent improvement on the chord DI):
   target hysteresis between frames, regions for weak peaks only, minimum region
   widths, N 4096, a steeper decimator, per-bin instead of identity locking.
@@ -896,7 +946,7 @@ In DTCM like `pvDiag`, so the debugger sees current values.
 | `overload` | times the task was still behind after a frame (yielded a tick) | 0 |
 | `peaks` | peaks in the last frame | ~10 sustained, hundreds at attacks |
 | `cycLast`, `cycMax` | last / worst frame, wall-clock cycles incl. ISR preemption | < HOP · 4 · 10 000 = 1.28 M at hop 32 |
-| `cycFwd`, `cycPeak`, `cycShift`, `cycInv`, `cycOla` | last frame by stage: window + FFT / peaks / region shift / inverse FFT / OLA | ~126 k / 60–80 k / 80 k / 138 k / 6 k |
+| `cycFwd`, `cycPeak`, `cycShift`, `cycInv`, `cycOla` | last frame by stage: window + FFT / peaks (incl. phase smoothing) / region shift / both inverse FFTs + both OLAs / rest | ~126 k / 60–120 k / 80 k / ~290 k / – |
 | `held` | peaks in the last frame that were kept by `STFT_PEAK_HOLD` | > 0 on chords |
 | `noisePpm` | noise level (median passband bin), ppm of a full-scale sine's peak bin | for tuning `STFT_NOISE_REL` |
 | `ghostSkip` | output samples a late frame did not add (slot already played) | 0 |

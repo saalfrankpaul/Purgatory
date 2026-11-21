@@ -18,13 +18,17 @@
  *        phase; identity locking keeps the lobe's relative phases ->
  *        Y[k + d] += X[k] * X[p] / |X[p]|  (no atan2, no phase tracking);
  *        HP / LP / band limit as a gain on the target bin
- *     4. inverse FFT, synthesis window (only the last 2M samples are non-zero)
- *        -> overlap-add into the output ring
- *   ISR: decimate -> input ring; output ring read STFT_DELAY decimated samples
- *   late (2M synthesis support + task slack) -> interpolate.
+ *        (phase per peak smoothed across frames: STFT_PHASE_SMOOTH)
+ *     4. two speeds: regions whose octave lies below STFT_XOVER_HZ go to the low
+ *        band, the rest to the high band; per band an inverse FFT, its synthesis
+ *        window (non-zero on the last 2M_LO / 2M_HI samples) -> overlap-add into
+ *        its own output ring
+ *   ISR: decimate -> input ring; low ring read 2M_LO + slack, high ring 2M_HI +
+ *   slack decimated samples late, summed -> interpolate (minimum-phase FIRs).
  *
  *   Prototype: testdata/analysis/stft_pv.py (variant Q6h: 8192 / 512 / hop 256
- *   at fs = 2048 / 128 / 64 here); M and hop then tuned on hardware (192 / 32).
+ *   at fs = 2048 / 128 / 64 here); M and hop then tuned on hardware (192 / 32),
+ *   then two-speed synthesis 192 / 96 (testdata/analysis/stft_2speed.py).
  *   Design, measurements and tuning: docs/ARCHITECTURE.md section 7b.
  */
 
@@ -33,6 +37,7 @@
 #if PE_STFT_UP
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include "FreeRTOS.h"
 #include "task.h"
@@ -43,17 +48,30 @@
 /* ---- parameters (vocoder ones in decimated samples, fs/4 ~ 12 kHz) ---- */
 #define STFT_DEC      4                    /* decimation factor */
 #define STFT_N        2048                 /* analysis length: 171 ms, 5.9 Hz bins (B3/C4 12.6 Hz apart resolved) */
-#define STFT_M        128                  /* short window part: synthesis support 2M = 32 ms. 128 -> 192 removed the
-                                            * "fighting" high notes in chords (A / G of DI_CHORDS); costs ~+10.7 ms
-                                            * latency (up voice to 50 %: ~37 ms vs ~27 ms Pitch Fork, F_UP reamp) */
+/* Two-speed synthesis (testdata/analysis/stft_2speed.py, eval_2speed.py). One analysis
+ * per frame (window falling over STFT_F); every peak's region goes, by its octave
+ * frequency, to the LOW band (output < STFT_XOVER_HZ: long synthesis 2*M_LO, clean on
+ * chords - short windows smear energy between the harmonics: offline -25 dB at M 128 vs
+ * -30 dB at 192 = reference octaver) or the HIGH band (short synthesis 2*M_HI: fast
+ * attack). Own inverse FFT, synthesis window and delay per band: the high band arrives
+ * 2*(M_LO - M_HI) earlier. Each band needs M <= STFT_F <= 2M. M_LO = M_HI = F = M gives
+ * the old single-speed engine. */
+#define STFT_F        192                  /* analysis window falling edge (phase reference at its peak, N - F) */
+#define STFT_M_LO     192                  /* low band: synthesis support 2M = 32 ms */
+#define STFT_M_HI     96                   /* high band: 2M = 16 ms */
+#define STFT_XOVER_HZ 800.0f               /* octave frequency of the split (800 offline: attack as fast as M 128,
+                                            * single low notes carry enough energy above it; 1200 / 2000 lose the gain) */
 #define STFT_HOP      32                   /* frame period 2.7 ms (<= M; power of two). 16 overloads the CPU together
                                             * with the PV down voice (pvDiag.lagMax > 1, skips) */
-#define STFT_SLACK    24                   /* output delay beyond 2M: time the task has to finish a frame (2 ms; 64 was blind-tested: no better) */
-#define STFT_DELAY    (2 * STFT_M + STFT_SLACK)
+#define STFT_SLACK    24                   /* output delay beyond 2M: time the task has to finish a frame (2 ms). 16 (1.33 ms)
+                                            * was tried with M 128 + phase smoothing: attack artefacts on hardware (suspected
+                                            * late attack frames -> ghost guard drops their first samples); watch stftDiag.late */
+#define STFT_DELAY_LO (2 * STFT_M_LO + STFT_SLACK)
+#define STFT_DELAY_HI (2 * STFT_M_HI + STFT_SLACK)
 #define STFT_RING     4096                 /* input ring, power of two, >= STFT_N + slack */
-#define STFT_ORING    1024                 /* output (overlap-add) ring, power of two, > STFT_DELAY + STFT_HOP */
+#define STFT_ORING    1024                 /* output (overlap-add) rings, power of two, > STFT_DELAY_LO + STFT_HOP */
 #define STFT_BINS     (STFT_N / 2 + 1)
-#define STFT_REF      (STFT_N - STFT_M)    /* phase reference = peak of the analysis window */
+#define STFT_REF      (STFT_N - STFT_F)    /* phase reference = peak of the analysis window */
 #define STFT_FLOOR    2.5e-5f              /* |X|^2 below this is no peak: ~ -100 dB re a full-scale sine (as in the prototype) */
 
 /* Peak / region robustness (second-opinion review, docs/ARCHITECTURE.md 7b).
@@ -64,9 +82,22 @@
 #define STFT_PEAK_HOLD  6                  /* frames (~16 ms): a bin within +-1 of a recent strict peak stays a peak while it
                                             * is still a bump on the slope (|X|^2 > geometric mean of its neighbours). 0 = off */
 #define STFT_NOISE_FLOOR 1                 /* 1: peak must also exceed the noise level (median of passband bins) x STFT_NOISE_REL */
-#define STFT_NOISE_REL  4.0f               /* amplitude factor (+12 dB) */
+#define STFT_NOISE_REL  2.0f               /* amplitude factor (+6 dB). 4 (+12 dB) made weak high octave partials
+                                            * drop in and out on chords (offline: dropouts 55 -> 34 with 2) */
 #define STFT_NOISE_K0   8                  /* noise median over bins K0 + i*KS, i < 64 (47 Hz .. ~2.7 kHz at fs/4) */
 #define STFT_NOISE_KS   7
+
+/* Per-peak phase smoothing. Unresolved partial pairs (power chords: harmonics
+ * 1-3 Hz apart) form one peak whose phase jitters from frame to frame; the
+ * overlap-add of 2M/HOP frames with jittering phases deepens the pair's natural
+ * beating (offline: 2x the input's modulation at M 128, ~1.7x at M 192; the
+ * reference octaver stays at the input's). Each peak is matched to the previous
+ * frame's (+-1 bin); its output phase advances by twice the smoothed input
+ * advance and is pulled toward the exact doubled phase (pitch stays exact).
+ * New peaks (attacks) start unsmoothed. testdata/analysis/stft_m_beat.py */
+#define STFT_PHASE_SMOOTH 1
+#define STFT_PS_KAPPA   0.15f              /* pull toward 2*phi per frame */
+#define STFT_PS_BETA    0.2f               /* input-advance smoothing per frame */
 
 /* decimation / interpolation FIRs (Blackman-windowed sinc, designed in stft_init) */
 #define DEC_TAPS      48                   /* flat to ~2.7 kHz, stop >= ~8.3 kHz (aliases there land beyond the octave's Nyquist) */
@@ -74,6 +105,9 @@
 #define INT_TAPS      160                  /* multiple of STFT_DEC: flat to ~5 kHz, stop >= ~6.7 kHz (images of the 4x upsampling) */
 #define INT_FC        5900.0f
 #define INT_PH        (INT_TAPS / STFT_DEC)
+#define STFT_FIR_MINPHASE 1                /* 1: minimum-phase versions of both FIRs (same magnitude response; group delay
+                                            * decimator 0.49 -> 0.15 ms, interpolator 1.66 -> 0.20 ms; designed offline by
+                                            * testdata/analysis/stft_minphase.py from the Blackman sincs below). 0 = linear phase */
 #define BAND_TOP_HZ   5500.0f              /* output band limit (gain -> 0 at the top, raised-cosine over BAND_TAPER_HZ) */
 #define BAND_TAPER_HZ 1000.0f
 
@@ -84,18 +118,66 @@
 #define UP_LP_HZ      5500.0f
 #define UP_LP_ORDER   2
 
-#if (STFT_HOP > STFT_M) || (STFT_ORING <= STFT_DELAY + STFT_HOP) || (INT_TAPS % STFT_DEC)
+#if (STFT_HOP > STFT_M_HI) || (STFT_ORING <= STFT_DELAY_LO + STFT_HOP) || (INT_TAPS % STFT_DEC) || (STFT_M_HI > STFT_M_LO)
 #error "STFT: hop / output ring / interpolator taps"
 #endif
-#if ((2 * STFT_M) % STFT_HOP) || (STFT_HOP & (STFT_HOP - 1))
-#error "STFT: 2*STFT_M must be a multiple of STFT_HOP (else the synthesis windows don't sum flat -> ripple at the frame rate), STFT_HOP a power of two"
+#if ((2 * STFT_M_LO) % STFT_HOP) || ((2 * STFT_M_HI) % STFT_HOP) || (STFT_HOP & (STFT_HOP - 1))
+#error "STFT: 2*M of each band must be a multiple of STFT_HOP (else the synthesis windows don't sum flat -> ripple at the frame rate), STFT_HOP a power of two"
+#endif
+#if (STFT_F < STFT_M_LO) || (STFT_F > 2 * STFT_M_LO) || (STFT_F < STFT_M_HI) || (STFT_F > 2 * STFT_M_HI)
+#error "STFT: each band needs M <= STFT_F <= 2M (the synthesis window Hann(2M) / wa must stay bounded)"
+#endif
+
+#if STFT_FIR_MINPHASE
+/* generated by testdata/analysis/stft_minphase.py (homomorphic, full magnitude);
+ * intHmin already includes the x4 zero-stuffing gain */
+static const float decHmin[48] = {
+	3.231785690e-04f, 2.262162472e-03f, 8.580887650e-03f, 2.326725190e-02f, 5.000530843e-02f, 8.954072070e-02f,
+	1.371025103e-01f, 1.816664864e-01f, 2.084367651e-01f, 2.043702444e-01f, 1.645901915e-01f, 9.637255892e-02f,
+	1.802746338e-02f, -4.759801593e-02f, -8.232198768e-02f, -8.011926646e-02f, -4.912345650e-02f, -7.152653956e-03f,
+	2.684224748e-02f, 4.098298869e-02f, 3.436648062e-02f, 1.528533119e-02f, -4.528390398e-03f, -1.612052153e-02f,
+	-1.681052712e-02f, -9.783156022e-03f, -8.814831387e-04f, 5.055960670e-03f, 6.285480401e-03f, 4.013963819e-03f,
+	7.585275484e-04f, -1.436109320e-03f, -1.898877808e-03f, -1.154043829e-03f, -1.505765431e-04f, 4.408385821e-04f,
+	4.850243888e-04f, 2.238392611e-04f, -3.352966339e-05f, -1.264943942e-04f, -7.783837226e-05f, 4.850586654e-07f,
+	2.665907009e-05f, 7.032765929e-06f, -4.025216704e-06f, 3.644989975e-07f, 3.423549233e-10f, -3.249037089e-10f,
+};
+static const float intHmin[160] = {
+	1.232853131e-04f, 1.016507051e-03f, 4.603829217e-03f, 1.502028923e-02f, 3.918108330e-02f, 8.616945678e-02f,
+	1.647377098e-01f, 2.788933937e-01f, 4.226901213e-01f, 5.764851133e-01f, 7.073613525e-01f, 7.755457208e-01f,
+	7.464168393e-01f, 6.047857609e-01f, 3.658769133e-01f, 7.724116924e-02f, -1.915877042e-01f, -3.700870120e-01f,
+	-4.116326706e-01f, -3.124872564e-01f, -1.160821546e-01f, 1.009655194e-01f, 2.570103313e-01f, 2.969049966e-01f,
+	2.136468984e-01f, 5.035618343e-02f, -1.189354914e-01f, -2.216984025e-01f, -2.182562952e-01f, -1.179680838e-01f,
+	2.705002457e-02f, 1.475179167e-01f, 1.896696435e-01f, 1.395082444e-01f, 2.735057615e-02f, -8.892766130e-02f,
+	-1.531558953e-01f, -1.379544374e-01f, -5.645222160e-02f, 4.651202686e-02f, 1.184419548e-01f, 1.257743084e-01f,
+	6.952512682e-02f, -1.737087563e-02f, -8.873819233e-02f, -1.094805515e-01f, -7.277656852e-02f, -1.706371019e-03f,
+	6.463233836e-02f, 9.240607360e-02f, 7.021104083e-02f, 1.342433448e-02f, -4.572164327e-02f, -7.620733948e-02f,
+	-6.439239554e-02f, -1.988374229e-02f, 3.128468980e-02f, 6.165296772e-02f, 5.696493914e-02f, 2.267177545e-02f,
+	-2.054981983e-02f, -4.903585634e-02f, -4.898324120e-02f, -2.297719289e-02f, 1.279598574e-02f, 3.839084092e-02f,
+	4.111617250e-02f, 2.168678309e-02f, -7.385683924e-03f, -2.961233900e-02f, -3.377367922e-02f, -1.945737353e-02f,
+	3.771694838e-03f, 2.252045411e-02f, 2.718752479e-02f, 1.676790534e-02f, -1.494554688e-03f, -1.690025647e-02f,
+	-2.146497988e-02f, -1.395755226e-02f, 1.771038212e-04f, 1.252669182e-02f, 1.662658824e-02f, 1.125481644e-02f,
+	4.819172156e-04f, -9.181319680e-03f, -1.263461539e-02f, -8.801948884e-03f, -7.171292836e-04f, 6.659128338e-03f,
+	9.406799852e-03f, 6.661679605e-03f, 6.846864015e-04f, -4.802517173e-03f, -6.866779850e-03f, -4.872028597e-03f,
+	-5.084068342e-04f, 3.472967610e-03f, 4.936395365e-03f, 3.456613983e-03f, 3.029678075e-04f, -2.519442367e-03f,
+	-3.497928501e-03f, -2.381278070e-03f, -1.257205408e-04f, 1.828410903e-03f, 2.440333233e-03f, 1.589613585e-03f,
+	-4.007745783e-06f, -1.322367128e-03f, -1.672176819e-03f, -1.022992183e-03f, 8.634019790e-05f, 9.492685713e-04f,
+	1.121456198e-03f, 6.286172898e-04f, -1.296364192e-04f, -6.735725409e-04f, -7.322783531e-04f, -3.621113944e-04f,
+	1.444010250e-04f, 4.701282604e-04f, 4.615143028e-04f, 1.878641837e-04f, -1.402035912e-04f, -3.203808167e-04f,
+	-2.761785758e-04f, -7.850819438e-05f, 1.243591998e-04f, 2.102211057e-04f, 1.515629156e-04f, 1.403935483e-05f,
+	-1.017065293e-04f, -1.289768553e-04f, -6.993966199e-05f, 1.929518379e-05f, 7.516147021e-05f, 6.918091782e-05f,
+	1.955392650e-05f, -3.044286801e-05f, -4.691813826e-05f, -2.678205699e-05f, 6.530379507e-06f, 2.562352011e-05f,
+	2.021839906e-05f, 1.222346633e-06f, -1.256110073e-05f, -1.151539247e-05f, -1.160140800e-06f, 6.241925769e-06f,
+	4.836436128e-06f, -7.307731466e-07f, -2.828734793e-06f, -5.106438318e-07f, 9.576810481e-07f, 1.364343568e-07f,
+	-1.982853100e-07f, 3.636998461e-08f, -1.146379466e-09f, -2.304058930e-09f,
+};
 #endif
 
 /* ---- state ---- */
 #define STFT_DTCM __attribute__((section(".dtcm_bss")))   /* 0 wait states; NOLOAD -> stft_init writes them */
 
 static float             stftIn[STFT_RING];      /* decimated input ring (ISR writes) */
-static float             stftOut[STFT_ORING];    /* overlap-add ring (task adds, ISR reads + clears) */
+static float             stftOutLo[STFT_ORING];  /* overlap-add rings, low / high band (task adds, ISR reads + clears) */
+static float             stftOutHi[STFT_ORING];
 static volatile uint32_t stftW = 0;              /* decimated samples written */
 static volatile uint32_t stftHopReady = 0;       /* hop boundaries (ISR) */
 static uint32_t          stftHopDone = 0;        /* hops processed (task) */
@@ -105,10 +187,19 @@ static STFT_DTCM float wa[STFT_N];               /* analysis window */
 static STFT_DTCM float fbuf[STFT_N];             /* FFT time-domain in / out (CMSIS destroys its input) */
 static STFT_DTCM float spec[STFT_N];             /* X, CMSIS packed: [0] = Re X0, [1] = Re X[N/2], then re/im */
 static STFT_DTCM float Y[STFT_N];                /* output spectrum, same packing */
-static float wsT[2 * STFT_M];                    /* synthesis window, last 2M samples (x OLA gain) */
+static float wsLo[2 * STFT_M_LO], wsHi[2 * STFT_M_HI];   /* synthesis windows, last 2M samples (x OLA gain) */
+static float Yhi[STFT_N];                        /* high band output spectrum (AXI: DTCM is full) */
+static int   stftKx;                             /* first output bin of the high band */
 static float gainT[STFT_BINS];                   /* HP x LP x band limit per output bin */
 static int16_t pkK[STFT_BINS / 2 + 1], pkD[STFT_BINS / 2 + 1], pkB[STFT_BINS / 2 + 1];   /* bin, shift, last bin of its region */
 static float   pkUr[STFT_BINS / 2 + 1], pkUi[STFT_BINS / 2 + 1], pkM[STFT_BINS / 2 + 1];
+#if STFT_PHASE_SMOOTH
+static float   pkF[STFT_BINS / 2 + 1];           /* sub-bin peak position k + d */
+static int16_t prvK[STFT_BINS / 2 + 1];          /* previous frame's peaks: bin, input phase, output phase, smoothed advance */
+static float   prvPh[STFT_BINS / 2 + 1], prvTh[STFT_BINS / 2 + 1], prvW[STFT_BINS / 2 + 1];
+static float   curPh[STFT_BINS / 2 + 1], curTh[STFT_BINS / 2 + 1], curW[STFT_BINS / 2 + 1];
+static int     prvN = 0;
+#endif
 #if STFT_PEAK_HOLD
 static uint8_t pkHold[STFT_BINS];                /* frames left in which bin k may be held as a peak */
 #endif
@@ -170,35 +261,46 @@ static void fir_design(float *h, int n, float fc, float fs) {
 	for (int i = 0; i < n; i++) h[i] /= sum;
 }
 
+/* synthesis window of a band: Hann(2M) / wa on the last 2M frame samples, x overlap-add gain */
+static void stft_synth_window(float *ws, int M) {
+	float s = 0.0f;
+	for (int n = 0; n < 2 * M; n++) {
+		float hs = 0.5f - 0.5f * cosf(2.0f * (float) M_PI * (float) n / (float) (2 * M));
+		int   j  = STFT_N - 2 * M + n;
+		ws[n] = (wa[j] > 1.0e-9f) ? hs / wa[j] : 0.0f;
+		s += hs;
+	}
+	const float g = (float) STFT_HOP / s;
+	for (int n = 0; n < 2 * M; n++) ws[n] *= g;
+}
+
 /* ---- init ---- */
 void stft_init(float sampleRate) {
 	const float fsd = sampleRate / (float) STFT_DEC;
 	memset((void *) &stftDiag, 0, sizeof stftDiag);
 	memset(stftIn, 0, sizeof stftIn);
-	memset(stftOut, 0, sizeof stftOut);
+	memset(stftOutLo, 0, sizeof stftOutLo);
+	memset(stftOutHi, 0, sizeof stftOutHi);
 	memset(decHist, 0, sizeof decHist);
 	memset(intHist, 0, sizeof intHist);
 	stftW = stftHopReady = stftHopDone = 0;
 	decPos = decPh = intPos = intPh = 0;
+#if STFT_PHASE_SMOOTH
+	prvN = 0;
+#endif
 
 	/* windows (Mauler/Martin-style low delay): analysis = rising half of a
 	 * Hann(2L) over L = N - M samples, then the falling half of a Hann(2M);
 	 * synthesis = non-zero only on the last 2M samples so that wa * ws =
 	 * Hann(2M) there. */
-	const int L = STFT_N - STFT_M;
+	const int L = STFT_N - STFT_F;
 	for (int n = 0; n < L; n++)
 		wa[n] = sqrtf(0.5f - 0.5f * cosf(2.0f * (float) M_PI * (float) n / (float) (2 * L)));
-	for (int n = 0; n < STFT_M; n++)
-		wa[L + n] = sqrtf(0.5f - 0.5f * cosf(2.0f * (float) M_PI * (float) (STFT_M + n) / (float) (2 * STFT_M)));
-	float s = 0.0f;
-	for (int n = 0; n < 2 * STFT_M; n++) {
-		float hs = 0.5f - 0.5f * cosf(2.0f * (float) M_PI * (float) n / (float) (2 * STFT_M));
-		int   j  = STFT_N - 2 * STFT_M + n;
-		wsT[n] = (wa[j] > 1.0e-9f) ? hs / wa[j] : 0.0f;
-		s += hs;
-	}
-	const float g = (float) STFT_HOP / s;            /* overlap-add gain: Hann(2M) summed over hops */
-	for (int n = 0; n < 2 * STFT_M; n++) wsT[n] *= g;
+	for (int n = 0; n < STFT_F; n++)
+		wa[L + n] = sqrtf(0.5f - 0.5f * cosf(2.0f * (float) M_PI * (float) (STFT_F + n) / (float) (2 * STFT_F)));
+	stft_synth_window(wsLo, STFT_M_LO);
+	stft_synth_window(wsHi, STFT_M_HI);
+	stftKx = (int) ceilf(STFT_XOVER_HZ / fsd * (float) STFT_N);
 
 	for (int k = 0; k < STFT_BINS; k++) {
 		float f = (float) k * fsd / (float) STFT_N, gk = 1.0f;
@@ -211,9 +313,15 @@ void stft_init(float sampleRate) {
 		}
 		gainT[k] = gk;
 	}
+#if STFT_FIR_MINPHASE
+	(void) fir_design;
+	for (int i = 0; i < DEC_TAPS; i++) decH[i] = decHmin[DEC_TAPS - 1 - i];  /* reversed: decH[k] meets the k-th oldest sample */
+	for (int i = 0; i < INT_TAPS; i++) intH[i] = intHmin[i];
+#else
 	fir_design(decH, DEC_TAPS, DEC_FC, sampleRate);
 	fir_design(intH, INT_TAPS, INT_FC, sampleRate);
 	for (int i = 0; i < INT_TAPS; i++) intH[i] *= (float) STFT_DEC;   /* zero-stuffing gain */
+#endif
 
 	memset(&fftS, 0, sizeof fftS);                 /* DTCM is NOLOAD */
 	arm_rfft_2048_fast_init_f32(&fftS);
@@ -244,13 +352,13 @@ float stft_process(float in) {
 		decPh = 0;
 		const float *h = decHist + decPos;             /* oldest .. newest = decHist[decPos .. decPos+TAPS-1] */
 		float xd = 0.0f;
-		for (int k = 0; k < DEC_TAPS; k++) xd += decH[k] * h[k];   /* symmetric FIR: order irrelevant */
+		for (int k = 0; k < DEC_TAPS; k++) xd += decH[k] * h[k];   /* decH stored time-reversed (oldest sample first) */
 
 		const uint32_t n = stftW;
 		stftIn[n & (STFT_RING - 1)] = xd;
-		const uint32_t r = (n - STFT_DELAY) & (STFT_ORING - 1);
-		const float yd = stftOut[r];
-		stftOut[r] = 0.0f;                             /* slot free for the next round */
+		const uint32_t rl = (n - STFT_DELAY_LO) & (STFT_ORING - 1), rh = (n - STFT_DELAY_HI) & (STFT_ORING - 1);
+		const float yd = stftOutLo[rl] + stftOutHi[rh];
+		stftOutLo[rl] = 0.0f;  stftOutHi[rh] = 0.0f;   /* slots free for the next round */
 		intHist[intPos] = intHist[intPos + INT_PH] = yd;
 		if (++intPos == INT_PH) intPos = 0;
 		intPh = 0;
@@ -287,8 +395,53 @@ static inline float fast_log2(float x) {
 	return e + (-0.34484843f * m + 2.02466578f) * m - 0.67487759f;
 }
 
+#if STFT_PHASE_SMOOTH
+#define PS_PI     3.14159265f
+#define PS_2PI    6.28318531f
+#define PS_ADV    (PS_2PI * (float) STFT_HOP / (float) STFT_N)   /* expected phase advance per hop, per bin */
+static inline float ps_wrap(float x) { return x - PS_2PI * floorf((x + PS_PI) * (1.0f / PS_2PI)); }
+/* atan2, max error ~1e-4 rad (polynomial on [0, 1] + octant folding) */
+static inline float ps_atan2(float y, float x) {
+	float ax = fabsf(x), ay = fabsf(y), mx = (ax > ay) ? ax : ay, mn = (ax > ay) ? ay : ax;
+	if (mx < 1e-30f) return 0.0f;
+	float a = mn / mx, q = a * a;
+	float r = ((-0.0464964749f * q + 0.15931422f) * q - 0.327622764f) * q * a + a;
+	if (ay > ax) r = 1.57079633f - r;
+	if (x < 0.0f) r = PS_PI - r;
+	return (y < 0.0f) ? -r : r;
+}
+/* sin / cos for x in [-pi, pi]: fold to [-pi/2, pi/2], Taylor to x^9 / x^8 (< 3e-5) */
+static inline void ps_sincos(float x, float *s, float *c) {
+	float cs = 1.0f;
+	if (x > 0.5f * PS_PI) { x = PS_PI - x; cs = -1.0f; }
+	else if (x < -0.5f * PS_PI) { x = -PS_PI - x; cs = -1.0f; }
+	float x2 = x * x;
+	*s = x * (1.0f + x2 * (-1.0f / 6.0f + x2 * (1.0f / 120.0f + x2 * (-1.0f / 5040.0f + x2 * (1.0f / 362880.0f)))));
+	*c = cs * (1.0f + x2 * (-0.5f + x2 * (1.0f / 24.0f + x2 * (-1.0f / 720.0f + x2 * (1.0f / 40320.0f)))));
+}
+#endif
+
 /* |X[k]|^2 from the CMSIS packing (k = 1 .. N/2-1) */
 static inline float pk_mag2(int k) { return spec[2 * k] * spec[2 * k] + spec[2 * k + 1] * spec[2 * k + 1]; }
+
+/* 4. synthesis window on the last 2M frame samples j = N-2M+n of one band, overlap-add
+ * into its ring. Rotated index: j >= REF -> j - REF; j < REF -> j - REF + N.
+ * Ghost guard: the ISR reads (and clears) slot s when it writes decimated sample
+ * s + delay. A late frame must not add into slots already played: the content would
+ * stay in the ring and play one lap (STFT_ORING) later. One sample of margin for an
+ * ISR that runs during this loop. */
+static void stft_ola(float *ring, const float *ws, int M, int delay, uint32_t t0) {
+	const uint32_t o0 = t0 + (uint32_t) (STFT_N - 2 * M), om = STFT_ORING - 1;
+	int n0 = (int32_t) (stftW + 1u - (uint32_t) delay - o0);
+	if (n0 < 0) n0 = 0;
+	if (n0 > 2 * M) n0 = 2 * M;
+	stftDiag.ghostSkip += (uint32_t) n0;
+	const int split = 2 * M - STFT_F;                  /* n < split: j < REF */
+	for (int n = n0; n < split; n++)
+		ring[(o0 + (uint32_t) n) & om] += fbuf[STFT_N - 2 * M + STFT_F + n] * ws[n];
+	for (int n = (n0 > split) ? n0 : (split > 0 ? split : 0); n < 2 * M; n++)
+		ring[(o0 + (uint32_t) n) & om] += fbuf[n - split] * ws[n];
+}
 
 /* Frame ending at decimated sample count t (samples t-N .. t-1). */
 static void stft_frame(uint32_t t) {
@@ -347,6 +500,9 @@ static void stft_frame(uint32_t t) {
 			float inv = 1.0f / sqrtf(mc);
 			pkK[np] = (int16_t) k;  pkD[np] = (int16_t) (tgt - k);  pkM[np] = held ? -mc : mc;
 			pkUr[np] = spec[2 * k] * inv;  pkUi[np] = spec[2 * k + 1] * inv;
+#if STFT_PHASE_SMOOTH
+			pkF[np] = (float) k + dd;
+#endif
 			np++;
 		}
 next:
@@ -359,6 +515,40 @@ next:
 		int k = pkK[i];
 		float l = pk_mag2(k - 1), r = pk_mag2(k + 1);
 		if (pkM[i] > l && pkM[i] >= r) pkHold[k] = STFT_PEAK_HOLD;
+	}
+#endif
+
+#if STFT_PHASE_SMOOTH
+	/* 2c'. phase smoothing per peak (see STFT_PHASE_SMOOTH): u = e^{j(th - phi)} */
+	{
+		int j = 0;
+		for (int i = 0; i < np; i++) {
+			const int k = pkK[i];
+			const float phi = ps_atan2(pkUi[i], pkUr[i]);
+			float th, w;
+			while (j < prvN && prvK[j] < k - 1) j++;              /* both lists ascending */
+			int jm = -1;
+			if (j < prvN && prvK[j] <= k + 1) {
+				jm = j;
+				if (j + 1 < prvN && prvK[j + 1] <= k + 1 && abs(prvK[j + 1] - k) < abs(prvK[j] - k)) jm = j + 1;
+			}
+			if (jm >= 0) {
+				const float ea  = (float) k * PS_ADV;
+				const float dev = ps_wrap(phi - prvPh[jm] - ea);
+				w = (1.0f - STFT_PS_BETA) * prvW[jm] + STFT_PS_BETA * (ea + dev);
+				const float pred = prvTh[jm] + 2.0f * w;
+				th = ps_wrap(pred + STFT_PS_KAPPA * ps_wrap(2.0f * phi - pred));
+				float sn, cs;
+				ps_sincos(ps_wrap(th - phi), &sn, &cs);
+				pkUr[i] = cs;  pkUi[i] = sn;
+			} else {                                             /* new peak: exact doubling (u = X_p / |X_p| as before) */
+				th = ps_wrap(2.0f * phi);
+				w  = pkF[i] * PS_ADV;
+			}
+			curPh[i] = phi;  curTh[i] = th;  curW[i] = w;
+		}
+		for (int i = 0; i < np; i++) { prvK[i] = pkK[i]; prvPh[i] = curPh[i]; prvTh[i] = curTh[i]; prvW[i] = curW[i]; }
+		prvN = np;
 	}
 #endif
 
@@ -380,43 +570,32 @@ next:
 	/* 3. move each region, gain at the target bin: Y[k + d] += X[k] u_p g[k + d]
 	 * (bins 0 and N/2 only carry a real part in the packing) */
 	memset(Y, 0, sizeof Y);
+	memset(Yhi, 0, sizeof Yhi);
 	if (np > 0) {
 		int i = 0;
 		for (int k = 1; k < STFT_BINS - 1; k++) {
 			while (i < np - 1 && k > pkB[i]) i++;    /* past this region's last bin -> next peak */
 			int kp = k + pkD[i];
 			if (kp <= 0 || kp >= STFT_BINS) continue;
+			float *Yb = (pkK[i] + pkD[i] >= stftKx) ? Yhi : Y;   /* band by the peak's octave bin: whole region together */
 			float gk = gainT[kp];
 			float xr = spec[2 * k] * gk, xi = spec[2 * k + 1] * gk, ur = pkUr[i], ui = pkUi[i];
 			float yr = xr * ur - xi * ui, yi = xr * ui + xi * ur;
-			if (kp == STFT_BINS - 1) Y[1] += yr;       /* Nyquist: real part only */
-			else { Y[2 * kp] += yr;  Y[2 * kp + 1] += yi; }
+			if (kp == STFT_BINS - 1) Yb[1] += yr;      /* Nyquist: real part only */
+			else { Yb[2 * kp] += yr;  Yb[2 * kp + 1] += yi; }
 		}
 	}
 	c3 = DWT->CYCCNT;
 	arm_rfft_fast_f32(&fftS, Y, fbuf, 1);              /* Y is destroyed */
+	stft_ola(stftOutLo, wsLo, STFT_M_LO, STFT_DELAY_LO, t0);
+	arm_rfft_fast_f32(&fftS, Yhi, fbuf, 1);
+	stft_ola(stftOutHi, wsHi, STFT_M_HI, STFT_DELAY_HI, t0);
 	c4 = DWT->CYCCNT;
-
-	/* 4. synthesis window on the last 2M frame samples j = N-2M+n: rotated
-	 * i = j - REF + N = N-M+n (n < M), j - REF = n-M (n >= M); overlap-add */
-	const uint32_t o0 = t0 + (uint32_t) (STFT_N - 2 * STFT_M), om = STFT_ORING - 1;
-	/* Ghost guard: the ISR reads (and clears) slot s when it writes decimated
-	 * sample s + STFT_DELAY. A late frame must not add into slots already played:
-	 * the content would stay in the ring and play one lap (STFT_ORING) later.
-	 * One sample of margin for an ISR that runs during this loop. */
-	int n0 = (int32_t) (stftW + 1u - (uint32_t) STFT_DELAY - o0);
-	if (n0 < 0) n0 = 0;
-	if (n0 > 2 * STFT_M) n0 = 2 * STFT_M;
-	stftDiag.ghostSkip += (uint32_t) n0;
-	for (int n = n0; n < STFT_M; n++)
-		stftOut[(o0 + (uint32_t) n) & om] += fbuf[STFT_N - STFT_M + n] * wsT[n];
-	for (int n = (n0 > STFT_M) ? n0 : STFT_M; n < 2 * STFT_M; n++)
-		stftOut[(o0 + (uint32_t) n) & om] += fbuf[n - STFT_M] * wsT[n];
 
 	/* profile of this frame (wall-clock cycles incl. ISR preemption) */
 	uint32_t c5 = DWT->CYCCNT;
 	stftDiag.cycFwd = c1 - c0;  stftDiag.cycPeak = c2 - c1;  stftDiag.cycShift = c3 - c2;
-	stftDiag.cycInv = c4 - c3;  stftDiag.cycOla  = c5 - c4;
+	stftDiag.cycInv = c4 - c3;  stftDiag.cycOla  = c5 - c4;   /* cycInv: both inverse FFTs + both OLAs */
 }
 
 static void StartStftTask(void *argument) {
@@ -440,7 +619,7 @@ static void StartStftTask(void *argument) {
 			stftDiag.cycLast = c;
 			if (c > stftDiag.cycMax) stftDiag.cycMax = c;
 			stftDiag.frames++;
-			/* the frame's first output slot (t - 2M) is read when stftW = t - 2M + STFT_DELAY = t + SLACK */
+			/* a band's first output slot (t - 2M) is read when stftW = t - 2M + 2M + SLACK = t + SLACK (both bands) */
 			if ((int32_t) (stftW - (t + STFT_SLACK)) > 0) stftDiag.late++;
 			/* still behind: this task runs above pvTask and would starve it
 			 * (no down voice) -> give it one tick; the up voice skips instead */
