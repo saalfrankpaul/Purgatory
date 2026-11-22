@@ -879,6 +879,9 @@ dry at equal pot positions.
 512 rfft + 256 cfft (long-window split) dominate `.rodata`. The image is
 **~124 KB of 128 KB**.
 
+**Supply current:** ~270 mA from the 9 V input (measured, release 1.0: 480 MHz,
+both caches on, both voices running).
+
 **CPU** (measured, `pvDiag` / `stftDiag`, `BUFFER_SIZE` 32; files at `-O2`):
 
 * **ISR:** `isrAvg` ~20 000 of 80 000 cycles (~25 %). It runs the oscillator bank

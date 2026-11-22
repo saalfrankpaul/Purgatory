@@ -44,6 +44,7 @@ Full runtime model, DSP derivations and concurrency analysis:
 | Controls | 9 potentiometers on ADC1 (circular DMA, TIM3-triggered), 2 foot-switches `SW_1` / `SW_2` on GPIOD |
 | Caches | **I-cache + D-cache on.** The 146 bytes of DMA buffers live in an MPU-carved non-cacheable region (`.dma_buffer`), so there's no cache maintenance. Both voices keep their FFT buffers in **DTCM** (0 wait states, no miss latency): ~123 KB of 128. |
 | Channels | left channel processed, right channel muted |
+| Power | 9 V DC; the pedal draws **~270 mA** (measured, release 1.0 firmware running) |
 
 The 9 pots map to 3 presets × `{ up, down, dry }` gain (index order matches the
 pot wiring):
