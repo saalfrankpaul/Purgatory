@@ -105,8 +105,10 @@ Full description: [`docs/ARCHITECTURE.md` §7b](docs/ARCHITECTURE.md#7b-stft-up-
 * **Two speeds.** Partials whose octave lies below 800 Hz are synthesised with
   M 192 (32 ms, clean on chords), the rest with M 96 (16 ms, fast attack): the
   treble of an attack arrives ~16 ms before the low part.
-* **Phase smoothing per peak** against the exaggerated beating of coinciding
-  harmonics (power / octave chords).
+* **Peak phase bias correction.** The asymmetric window biases a peak's measured
+  phase by its sub-bin offset; when a partial flips to the neighbouring bin the
+  phase jumped, which doubled into audible pitch spikes ("voices dropping out" on
+  octave chords). Corrected with a table measured at start-up.
 * **Per frame** (`stftTask`, every `STFT_HOP` = 32 decimated samples ≈ 2.7 ms):
   forward FFT → peaks (local maxima) → every bin joins the region of its nearest
   peak and the region moves by round(2·peak) − peak bins → new phase = the
@@ -210,13 +212,14 @@ top of `main.c`, `pitchShiftSTFT.c` or `pitchShiftPV.c`.
 | `STFT_M_LO` / `STFT_M_HI` | synthesis length of the low / high band, **192 / 96**. Bigger = cleaner (less energy between the harmonics), each step of 1 adds 2 decimated samples (~0.17 ms) to that band. Steps of 16; `M_HI` ≤ F ≤ 2·`M_HI` and `M_LO` ≤ F ≤ 2·`M_LO`. |
 | `STFT_F` | falling edge of the analysis window, **192** (usually = `M_LO`). |
 | `STFT_XOVER_HZ` | octave frequency of the split, **800**. Lower = faster low notes, more fuzz. |
-| `STFT_PHASE_SMOOTH` | per-peak phase smoothing, **1** (κ 0.15, β 0.2). |
+| `STFT_PHASE_CORR` | peak phase bias correction, **1**. |
+| `STFT_PHASE_SMOOTH` | per-peak phase smoothing, **0** (superseded by the bias correction). |
 | `STFT_HOP` | frame period, **32** (2.7 ms). Power of two, ≤ M, 2·M a multiple of it (compile-time check). 16 overloads the CPU next to the PV down voice. |
 | `STFT_SLACK` | output delay beyond 2·M = time the task has to finish a frame (24 = 2 ms). |
 | `UP_HP_HZ` / `UP_HP_ORDER` | high-pass on the octave (output frequency): 100 Hz, 2nd order. Order 0 = off. |
 | `UP_LP_HZ` / `UP_LP_ORDER` | low-pass on the octave: 5.5 kHz, 2nd order — the brightness control. |
 | `BAND_TOP_HZ` / `BAND_TAPER_HZ` | hard band end (5.5 kHz, raised-cosine over 1 kHz), just below the 6 kHz Nyquist of the quarter rate — can only go lower. |
-| `STFT_FLOOR` | \|X\|² below this is no peak (2.5e-5 ≈ −100 dB). Higher gates the octaved input hiss in silence (−85 dBFS now) at the cost of soft decays. |
+| `STFT_FLOOR` | \|X\|² below this is no peak (**2.5e-7** ≈ −120 dB). At −100 dB decaying chord harmonics flickered in and out; the hiss is gated by the adaptive noise floor (`STFT_NOISE_FLOOR`, `STFT_NOISE_REL` 2.0). |
 
 **Down voice, PV** (`pitchShiftPV.c`; full table in [`docs/ARCHITECTURE.md` §7.3](docs/ARCHITECTURE.md#73-parameters)):
 
@@ -252,10 +255,10 @@ top of `main.c`, `pitchShiftSTFT.c` or `pitchShiftPV.c`.
   apart) beat audibly an octave up; the reference octaver does the same.
 * **Up-voice delay** — ~25 ms to half level on average; low notes ~35 ms
   (their octave lies mostly in the slow, clean band; see [Latency](#latency)).
-* **Up voice on power / octave chords** — coinciding harmonics beat; the
-  smoothing brought it close to, not down to, the reference octaver.
+* **Up voice on power / octave chords** — coinciding harmonics beat, as on the
+  reference octaver; since the phase bias correction at about its level.
 * **Up-voice band** — ends at ~5.5 kHz (quarter-rate vocoder). Its octave of
-  input hiss sits at ~−85 dBFS in silence (`STFT_FLOOR` can gate it).
+  input hiss sits at ~−85 dBFS in silence (inaudible; `STFT_NOISE_REL` gates it).
 * **Polyphony (granular engine)** — a single time-shift cannot phase-align
   inharmonically related notes, so complex chords keep some residual warble.
   The hybrid / PV engines are the answer to this.

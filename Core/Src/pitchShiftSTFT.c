@@ -72,16 +72,19 @@
 #define STFT_ORING    1024                 /* output (overlap-add) rings, power of two, > STFT_DELAY_LO + STFT_HOP */
 #define STFT_BINS     (STFT_N / 2 + 1)
 #define STFT_REF      (STFT_N - STFT_F)    /* phase reference = peak of the analysis window */
-#define STFT_FLOOR    2.5e-5f              /* |X|^2 below this is no peak: ~ -100 dB re a full-scale sine (as in the prototype) */
+#define STFT_FLOOR    2.5e-8f              /* |X|^2 below this is no peak: ~ -120 dB re a full-scale sine. Was -100 dB: decaying
+                                            * chord harmonics flickered in and out around it (octave chord: 3.8 dB wobble ->
+                                            * 1.0 dB offline); the hiss is gated by STFT_NOISE_FLOOR (silence unchanged) */
 
 /* Peak / region robustness (second-opinion review, docs/ARCHITECTURE.md 7b).
  * The analysis window has a wide skirt (energy outside +-6 bins only ~-27 dB):
  * a weak chord note can drop out of the peak set for a few frames, or a region
  * boundary can sit on a strong neighbour's skirt. */
 #define STFT_REGION_MIN 1                  /* 1: region boundary at the magnitude minimum between two peaks (0: midpoint) */
-#define STFT_PEAK_HOLD  6                  /* frames (~16 ms): a bin within +-1 of a recent strict peak stays a peak while it
-                                            * is still a bump on the slope (|X|^2 > geometric mean of its neighbours). 0 = off */
-#define STFT_NOISE_FLOOR 1                 /* 1: peak must also exceed the noise level (median of passband bins) x STFT_NOISE_REL */
+#define STFT_PEAK_HOLD  0                  /* frames: a bin within +-1 of a recent strict peak stays a peak while it is still a
+                                            * bump on the slope (|X|^2 > geometric mean of its neighbours). 0 = off (octave chord
+                                            * calmer without it on hardware, UP-108) */
+#define STFT_NOISE_FLOOR 0                 /* 1: peak must also exceed the noise level (median of passband bins) x STFT_NOISE_REL */
 #define STFT_NOISE_REL  2.0f               /* amplitude factor (+6 dB). 4 (+12 dB) made weak high octave partials
                                             * drop in and out on chords (offline: dropouts 55 -> 34 with 2) */
 #define STFT_NOISE_K0   8                  /* noise median over bins K0 + i*KS, i < 64 (47 Hz .. ~2.7 kHz at fs/4) */
@@ -95,9 +98,22 @@
  * frame's (+-1 bin); its output phase advances by twice the smoothed input
  * advance and is pulled toward the exact doubled phase (pitch stays exact).
  * New peaks (attacks) start unsmoothed. testdata/analysis/stft_m_beat.py */
-#define STFT_PHASE_SMOOTH 1
+#define STFT_PHASE_SMOOTH 0                /* superseded by STFT_PHASE_CORR (offline: no extra gain with it, bends slightly worse) */
 #define STFT_PS_KAPPA   0.15f              /* pull toward 2*phi per frame */
 #define STFT_PS_BETA    0.2f               /* input-advance smoothing per frame */
+
+/* Peak phase bias correction. The analysis window is asymmetric, so its spectrum is
+ * complex: the phase measured at a peak bin carries a bias of about -1.9 * d rad
+ * (d = sub-bin offset). When a partial sits near a half bin and the peak flips to
+ * the neighbouring bin (beating pairs, vibrato, bends, attack pitch drift), d jumps
+ * from -0.5 to +0.5 and the phase by ~1.9 rad; doubled, that was an audible pitch
+ * spike (octave chord: 30-40 cents on the strongest octave line). The table bias(d)
+ * is measured at init with synthetic sines through the same window, FFT and
+ * sub-bin estimate (stays right if STFT_F changes); u = X_p/|X_p| * e^{-j bias(d)}.
+ * Offline (testdata/analysis/stft_2speed.py, magw_test.py / pc_am_test.py): pitch
+ * spikes halved, octave-chord wobble at the reference octaver's level, bends better. */
+#define STFT_PHASE_CORR 1
+#define PC_N            33                 /* table points over d = -0.5 .. 0.5 */
 
 /* decimation / interpolation FIRs (Blackman-windowed sinc, designed in stft_init) */
 #define DEC_TAPS      48                   /* flat to ~2.7 kHz, stop >= ~8.3 kHz (aliases there land beyond the octave's Nyquist) */
@@ -203,6 +219,10 @@ static int     prvN = 0;
 #if STFT_PEAK_HOLD
 static uint8_t pkHold[STFT_BINS];                /* frames left in which bin k may be held as a peak */
 #endif
+#if STFT_PHASE_CORR
+static float   pcD[PC_N], pcB[PC_N];             /* measured sub-bin estimate d -> phase bias (rad), d ascending */
+static float   pkBias[STFT_BINS / 2 + 1];        /* bias of each peak this frame */
+#endif
 
 static float decH[DEC_TAPS], decHist[2 * DEC_TAPS];   /* history doubled -> contiguous dot product */
 static int   decPos = 0, decPh = 0;
@@ -260,6 +280,9 @@ static void fir_design(float *h, int n, float fc, float fs) {
 	}
 	for (int i = 0; i < n; i++) h[i] /= sum;
 }
+
+static inline float fast_log2(float x);                /* defined with the task side below */
+static inline float pk_mag2(int k);
 
 /* synthesis window of a band: Hann(2M) / wa on the last 2M frame samples, x overlap-add gain */
 static void stft_synth_window(float *ws, int M) {
@@ -333,6 +356,32 @@ void stft_init(float sampleRate) {
 		fftS.Sint.pBitRevTable = fftBr;
 		fftS.pTwiddleRFFT      = fftTwR;
 	}
+#if STFT_PHASE_CORR
+	/* bias table: a sine at bin 40 + delta with phase 0.7 at the window peak, through
+	 * the analysis window, rotation, FFT and the runtime sub-bin estimate */
+	for (int q = 0; q < PC_N; q++) {
+		const float delta = -0.5f + (float) q / (float) (PC_N - 1);
+		const float w0 = 2.0f * (float) M_PI * (40.0f + delta) / (float) STFT_N;
+		for (int m = 0; m < STFT_N; m++) {
+			int j = (m + STFT_REF) % STFT_N;                /* rotated index m <- original j */
+			fbuf[m] = cosf(w0 * (float) (j - STFT_REF) + 0.7f) * wa[j];
+		}
+		arm_rfft_fast_f32(&fftS, fbuf, spec, 0);
+		int kq = 2; float best = 0.0f;
+		for (int k = 2; k < 80; k++) { float m2 = pk_mag2(k); if (m2 > best) { best = m2; kq = k; } }
+		float a = fast_log2(pk_mag2(kq - 1) + 1e-30f), b = fast_log2(pk_mag2(kq)), c = fast_log2(pk_mag2(kq + 1) + 1e-30f);
+		float den = a - 2.0f * b + c, d = (den < -1e-9f) ? 0.5f * (a - c) / den : 0.0f;
+		if (d > 0.5f) d = 0.5f; else if (d < -0.5f) d = -0.5f;
+		float bias = atan2f(spec[2 * kq + 1], spec[2 * kq]) - 0.7f;
+		bias -= 2.0f * (float) M_PI * floorf((bias + (float) M_PI) / (2.0f * (float) M_PI));
+		pcD[q] = d;  pcB[q] = bias;
+	}
+	for (int q = 1; q < PC_N; q++) {                       /* keep d ascending (insertion sort; normally a no-op) */
+		float dq = pcD[q], bq = pcB[q]; int r = q - 1;
+		while (r >= 0 && pcD[r] > dq) { pcD[r + 1] = pcD[r]; pcB[r + 1] = pcB[r]; r--; }
+		pcD[r + 1] = dq;  pcB[r + 1] = bq;
+	}
+#endif
 }
 
 void stft_start_task(void) {
@@ -395,7 +444,7 @@ static inline float fast_log2(float x) {
 	return e + (-0.34484843f * m + 2.02466578f) * m - 0.67487759f;
 }
 
-#if STFT_PHASE_SMOOTH
+#if STFT_PHASE_SMOOTH || STFT_PHASE_CORR
 #define PS_PI     3.14159265f
 #define PS_2PI    6.28318531f
 #define PS_ADV    (PS_2PI * (float) STFT_HOP / (float) STFT_N)   /* expected phase advance per hop, per bin */
@@ -418,6 +467,20 @@ static inline void ps_sincos(float x, float *s, float *c) {
 	float x2 = x * x;
 	*s = x * (1.0f + x2 * (-1.0f / 6.0f + x2 * (1.0f / 120.0f + x2 * (-1.0f / 5040.0f + x2 * (1.0f / 362880.0f)))));
 	*c = cs * (1.0f + x2 * (-0.5f + x2 * (1.0f / 24.0f + x2 * (-1.0f / 720.0f + x2 * (1.0f / 40320.0f)))));
+}
+#endif
+
+#if STFT_PHASE_CORR
+/* phase bias for a sub-bin estimate d (linear interpolation in the measured table) */
+static inline float pc_bias(float d) {
+	int q = (int) ((d + 0.5f) * (float) (PC_N - 1));
+	if (q < 0) q = 0; else if (q > PC_N - 2) q = PC_N - 2;
+	while (q > 0 && d < pcD[q]) q--;
+	while (q < PC_N - 2 && d > pcD[q + 1]) q++;
+	float den = pcD[q + 1] - pcD[q];
+	float t = (den > 1e-9f) ? (d - pcD[q]) / den : 0.0f;
+	if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+	return pcB[q] + t * (pcB[q + 1] - pcB[q]);
 }
 #endif
 
@@ -468,7 +531,7 @@ static void stft_frame(uint32_t t) {
 			while (j >= 0 && tmp[j] > v) { tmp[j + 1] = tmp[j]; j--; }
 			tmp[j + 1] = v;
 		}
-		stftDiag.noisePpm = (uint32_t) (sqrtf(tmp[32]) / (sqrtf(STFT_FLOOR) * 1.0e5f) * 1.0e6f);
+		stftDiag.noisePpm = (uint32_t) (sqrtf(tmp[32]) / 500.0f * 1.0e6f);   /* 500 ~ |X| of a full-scale sine's peak bin */
 		float nf = tmp[32] * (STFT_NOISE_REL * STFT_NOISE_REL);
 		if (nf > floor2) floor2 = nf;
 	}
@@ -503,6 +566,16 @@ static void stft_frame(uint32_t t) {
 #if STFT_PHASE_SMOOTH
 			pkF[np] = (float) k + dd;
 #endif
+#if STFT_PHASE_CORR
+			pkBias[np] = pc_bias(dd);
+#if !STFT_PHASE_SMOOTH
+			{                                            /* u = X_p/|X_p| * e^{-j bias} */
+				float sb, cb, ur = pkUr[np], ui = pkUi[np];
+				ps_sincos(pkBias[np], &sb, &cb);
+				pkUr[np] = ur * cb + ui * sb;  pkUi[np] = ui * cb - ur * sb;
+			}
+#endif
+#endif
 			np++;
 		}
 next:
@@ -524,7 +597,13 @@ next:
 		int j = 0;
 		for (int i = 0; i < np; i++) {
 			const int k = pkK[i];
-			const float phi = ps_atan2(pkUi[i], pkUr[i]);
+			const float phir = ps_atan2(pkUi[i], pkUr[i]);
+#if STFT_PHASE_CORR
+			const float bias = pkBias[i];
+#else
+			const float bias = 0.0f;
+#endif
+			const float phi = phir - bias;               /* bias-free input phase */
 			float th, w;
 			while (j < prvN && prvK[j] < k - 1) j++;              /* both lists ascending */
 			int jm = -1;
@@ -538,12 +617,14 @@ next:
 				w = (1.0f - STFT_PS_BETA) * prvW[jm] + STFT_PS_BETA * (ea + dev);
 				const float pred = prvTh[jm] + 2.0f * w;
 				th = ps_wrap(pred + STFT_PS_KAPPA * ps_wrap(2.0f * phi - pred));
-				float sn, cs;
-				ps_sincos(ps_wrap(th - phi), &sn, &cs);
-				pkUr[i] = cs;  pkUi[i] = sn;
-			} else {                                             /* new peak: exact doubling (u = X_p / |X_p| as before) */
+			} else {                                             /* new peak: exact doubling */
 				th = ps_wrap(2.0f * phi);
 				w  = pkF[i] * PS_ADV;
+			}
+			{                                                    /* the lobe peak gets th + bias: its sinusoid has phase th */
+				float sn, cs;
+				ps_sincos(ps_wrap(th + bias - phir), &sn, &cs);
+				pkUr[i] = cs;  pkUi[i] = sn;
 			}
 			curPh[i] = phi;  curTh[i] = th;  curW[i] = w;
 		}

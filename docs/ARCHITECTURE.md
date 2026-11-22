@@ -778,8 +778,10 @@ Vocoder lengths are in decimated samples (fs/4 ≈ 11 998 Hz).
 | `STFT_SLACK` | 24 (2 ms) | output delay beyond 2M = the time `stftTask` has to finish a frame. 64 was compared blind: no better. 16 caused attack artefacts once the frame got more expensive (§7b.6). |
 | `STFT_DELAY_LO` / `_HI` | 2M + SLACK = 408 / 216 (34.0 / 18.0 ms) | output read delay per band |
 | `STFT_RING` / `STFT_ORING` | 4096 / 1024 | input ring (≥ N + slack) / overlap-add rings, one per band (> `DELAY_LO` + HOP) |
-| `STFT_PHASE_SMOOTH`, `STFT_PS_KAPPA` / `_BETA` | 1, 0.15 / 0.2 | per-peak phase smoothing (§7b.4 step 2c) |
-| `STFT_FLOOR` | 2.5e-5 (\|X\|², ≈ −100 dB re full scale) | peaks below are ignored |
+| `STFT_PHASE_CORR` | **1** | peak phase bias correction (§7b.4 step 2), table measured at init |
+| `STFT_PHASE_SMOOTH`, `STFT_PS_KAPPA` / `_BETA` | **0**, 0.15 / 0.2 | per-peak phase smoothing (§7b.4); superseded by the bias correction |
+| `STFT_FLOOR` | **2.5e-7** (\|X\|², ≈ −120 dB re full scale) | peaks below are ignored. Was −100 dB: decaying chord harmonics flickered in and out around it; the hiss is gated by the noise floor |
+| `STFT_PEAK_HOLD` | **0** | off: the octave chord was calmer without it on the pedal (UP-108) |
 | `STFT_NOISE_FLOOR`, `STFT_NOISE_REL` | 1, **2.0** | peaks must also exceed the noise median × REL² (+6 dB). 4.0 (+12 dB) made weak high octave partials drop in and out on chords |
 | `DEC_TAPS` / `DEC_FC` | 48 / 5.5 kHz | decimator, Blackman-windowed sinc: flat to ~2.7 kHz; what aliases lands beyond the octave's band |
 | `INT_TAPS` / `INT_FC` | 160 / 5.9 kHz | interpolator (40 taps per phase): flat to ~5 kHz, images of the 4× upsampling ≥ 6.7 kHz suppressed |
@@ -836,7 +838,19 @@ For the frame ending at decimated sample t (samples t − N … t − 1):
    Multiplying by `u` adds the peak's phase once, so the peak bin gets 2φ while
    every other bin of the lobe keeps its phase *relative* to the peak (identity
    phase locking). No phase unwrapping.
-   **Phase smoothing** (`STFT_PHASE_SMOOTH`): `u` is replaced by `e^{j(θ − φ)}`.
+   **Phase bias correction** (`STFT_PHASE_CORR`, on): the analysis window is
+   asymmetric, so its spectrum is complex and the phase measured at a peak bin
+   carries a bias of about −1.9·d rad (d = sub-bin offset). When a partial sits near
+   a half bin and the peak flips to the neighbouring bin, d jumps from −0.5 to +0.5
+   and the phase by ~1.9 rad; doubled, that was a pitch spike (octave chord: 30–40
+   cents on the strongest octave line, the "voices dropping out"; also beating
+   pairs, vibrato, bends, attack pitch drift). `u = X[k]/|X[k]| · e^{−j·bias(d)}`.
+   The table bias(d) (33 points) is measured in `stft_init` with synthetic sines
+   through the same window, rotation, FFT and sub-bin estimate, so it follows
+   `STFT_F`. The second-opinion review had predicted this; the first offline try
+   used an analytic formula with the wrong sign (bends got worse), the measured
+   table is right.
+   **Phase smoothing** (`STFT_PHASE_SMOOTH`, off by default): `u` is replaced by `e^{j(θ − φ)}`.
    Each peak is matched to the previous frame's within ±1 bin. Its output phase θ
    advances by twice the smoothed input advance (β = 0.2 per frame) and is pulled
    toward the exact 2φ (κ = 0.15), so the pitch stays exact. New peaks start at 2φ.
@@ -844,7 +858,8 @@ For the frame ending at decimated sample t (samples t − N … t − 1):
    are one peak whose phase jitters from frame to frame, and the overlap-add of
    jittering frames deepened the pair's natural beating (offline up to 2×, the
    reference octaver stays at the input's). Fast polynomial `atan2` / sin / cos,
-   ~80 cycles per peak.
+   ~80 cycles per peak. With the bias correction it brings no further gain
+   (offline) and bends track slightly better without it, so it is off.
 4. **Two syntheses.** The region of a peak whose target bin is ≥ the crossover bin
    goes into `Yhi`, the rest into `Y`. Per band: inverse FFT, the last 2M frame
    samples `× ws` (Hann(2M) / `wa`, scaled by HOP / ΣHann(2M)), overlap-add into
@@ -923,9 +938,26 @@ M 192); single speed M 128: 24 ms. The reference octaver: ~27 ms to 50 %,
   dropouts 41 per 4 s (M 128: 58, reference 34), silence −85 dBFS. Open: low notes
   are slower (B1 35 ms), fuzz above 800 Hz is the highest of all variants
   (−23.5 dB), palm mutes > 25 c 28.7 % (single speed M 192: 15.6 %).
+* **"Voices dropping out" on octave chords** (DI-105, UP-106 … UP-113, PF_UP-107).
+  Paths that did not explain it:
+  * the high band's M or stronger smoothing there;
+  * merging close peaks;
+  * input noise: the model fed with pedal-level noise sounded the same as with a
+    clean input (Paul);
+  * a per-region or per-bin expander, and a stability gate.
+  The floor fix (−120 dB) cured the flicker of decaying harmonics. Paul pointed to
+  0.47–0.70 s; the frequency (not level) trace of the strongest octave line showed
+  30–40 cent spikes exactly at the frames where its pair's peak flipped between
+  bins 24 and 25, which led to the **phase bias correction**. Result on the pedal
+  (UP-113 vs UP-104, pitch > 25 c): palm mutes 28.7 → 9.9 %, power chords
+  4.1 → 1.5 %, Cmaj7 21.2 → 16.6 %, C3/D3 changes 5.2 → 3.7 %, single notes
+  0.2 → 0.0 %. Latency unchanged.
 * **Tried offline, not adopted** (no consistent improvement on the chord DI):
   target hysteresis between frames, regions for weak peaks only, minimum region
-  widths, N 4096, a steeper decimator, per-bin instead of identity locking.
+  widths, N 4096, a steeper decimator, per-bin instead of identity locking, a skirt
+  taper (−1 dB fuzz at best), fractional target placement (no effect),
+  magnitude-weighted phase smoothing, a stability gate and a per-bin expander
+  against input noise (noise was not what is heard).
 
 **Final re-amp** (same DI as the reference octaver; share of pitch measurements
 > 25 cents off): single notes 0.2 % (reference 0.4 %), palm mutes 15.6 % (27.3 %),
