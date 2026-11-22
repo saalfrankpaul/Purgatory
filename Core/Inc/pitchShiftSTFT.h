@@ -1,8 +1,9 @@
 /*
  * pitchShiftSTFT.h
  *
- *   STFT phase-vocoder octave up for Purgatory (PITCH_ENGINE_HYBRID: up voice;
- *   the down voice stays on pitchShiftPV.c).
+ *   Purgatory up voice (octave up): STFT phase vocoder at fs/4 with identity
+ *   phase locking, peak phase bias correction and two-speed synthesis. The down
+ *   voice is pitchShiftPV.c.
  *
  *   ISR side (from processData): stft_process() per input sample returns the
  *   up-voice sample. The FFT work runs in stftTask, which stft_start_task()

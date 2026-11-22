@@ -85,35 +85,16 @@ void audioEngineInit(void);   /* one-time pitch-engine init, before osKernelStar
 
 /* USER CODE BEGIN Private defines */
 
-/* Pitch engine selection (compile-time). GRANULAR = 2-head granular / WSOLA,
- * PV = phase vocoder with oscillator bank (pitchShiftPV.c), HYBRID = STFT
- * phase vocoder up voice (pitchShiftSTFT.c: natural, stable on chords) + PV
- * down voice. */
-#define PITCH_ENGINE_GRANULAR 0
-#define PITCH_ENGINE_PV       1
-#define PITCH_ENGINE_HYBRID   2
-#define PITCH_ENGINE          PITCH_ENGINE_HYBRID
-
-/* Which engine renders which voice */
-#define PE_GRAIN_DOWN  (PITCH_ENGINE == PITCH_ENGINE_GRANULAR)
-#define PE_GRAIN_UP    (PITCH_ENGINE == PITCH_ENGINE_GRANULAR)
-#define PE_STFT_UP     (PITCH_ENGINE == PITCH_ENGINE_HYBRID)
-#define PE_PV          (PITCH_ENGINE == PITCH_ENGINE_PV || PITCH_ENGINE == PITCH_ENGINE_HYBRID)
-#define PE_PV_UP       (PITCH_ENGINE == PITCH_ENGINE_PV)
-
+/* Octave ratio of the down voice (pitchShiftPV.c; the up voice in
+ * pitchShiftSTFT.c doubles phases directly). */
 #define PITCH_RATIO_DOWN   0.5f           /* one octave down */
-#define PITCH_RATIO_UP     2.0f           /* one octave up   */
 
-/* Makeup gain on the wet voices only (not dry), per voice. Granular voices come
- * out window-attenuated (~0.5-0.7x) -> 2x. The phase vocoder scales its
- * oscillators to unity itself and has its own per-voice gain + soft clipper -> 1x;
- * in the hybrid 2x as well (H1 reamp: PV down ~5 dB under the granular up voice,
- * "way too quiet"). Applied after the PV soft clipper -> level, not drive. */
-#define PITCH_MAKEUP_DOWN  ((PE_GRAIN_DOWN || PITCH_ENGINE == PITCH_ENGINE_HYBRID) ? 2.0f : 1.0f)
-/* STFT up voice comes out at ~input level (after its HP / LP / band limit);
- * 2x (+6 dB) set by ear on hardware -> F_UP reamp: up ~+1..2.5 dB over the
- * loopback, down ~+1..3 dB. */
-#define PITCH_MAKEUP_UP    (PE_GRAIN_UP ? 2.0f : (PE_STFT_UP ? 2.0f : 1.0f))
+/* Makeup gain on the wet voices only (not dry), applied after the PV soft
+ * clipper -> level, not drive. Down 2x: the PV down voice came out ~5 dB under
+ * the up voice ("way too quiet", H1 reamp). Up 2x: the STFT up voice comes out at
+ * ~input level; set by ear (F_UP reamp: up ~+1..2.5 dB over the loopback). */
+#define PITCH_MAKEUP_DOWN  2.0f
+#define PITCH_MAKEUP_UP    2.0f
 
 /* USER CODE END Private defines */
 
