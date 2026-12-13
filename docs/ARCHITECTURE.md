@@ -690,7 +690,7 @@ M 192); single speed M 128: 24 ms. The reference octaver: ~27 ms to 50 %,
   is the price.
 * **Region robustness.** These came from the second-opinion review: the
   magnitude-minimum boundaries (kept), a peak hold, and a noise-adaptive peak
-  floor. Paul heard no change on the remaining chord artefact. That artefact turned
+  floor. None of them audibly changed the remaining chord artefact. That artefact turned
   out to sit on the *harmonics of the low chord notes* (audible on an A power chord
   alone), not on weak high notes. The peak hold made the octave chord slightly less
   calm (UP-108). The noise floor ended up off in the tested release build. Both
@@ -709,7 +709,7 @@ M 192); single speed M 128: 24 ms. The reference octaver: ~27 ms to 50 %,
   bias correction (no further gain, bends better without it) and removed for 1.0.
 * **Energy between the harmonics ("harmonics going in and out").** In a spectrogram
   the pedal showed fuzz between the octave lines that the reference octaver does
-  not have (Paul confirmed that this is what he hears). Energy between the lines
+  not have (listening tests confirmed that this is the audible artefact). Energy between the lines
   relative to on the lines: M 128 −25 dB, M 192 −30 dB, M 256 −32 dB, reference
   −30.5 dB. Not changed by the smoothing, a skirt taper (at best −1 dB) or the
   noise floor: it is the short synthesis itself. Hence the **two speeds**
@@ -729,10 +729,10 @@ M 192); single speed M 128: 24 ms. The reference octaver: ~27 ms to 50 %,
   * the high band's M or stronger smoothing there;
   * merging close peaks;
   * input noise: the model fed with pedal-level noise sounded the same as with a
-    clean input (Paul);
+    clean input (listening test);
   * a per-region or per-bin expander, and a stability gate.
   Lowering the floor (−100 → −120, then −130 dB) cured the flicker of decaying
-  harmonics. Paul pointed to
+  harmonics. Listening narrowed the dropouts down to
   0.47–0.70 s; the frequency (not level) trace of the strongest octave line showed
   30–40 cent spikes exactly at the frames where its pair's peak flipped between
   bins 24 and 25, which led to the **phase bias correction**. Result on the pedal
